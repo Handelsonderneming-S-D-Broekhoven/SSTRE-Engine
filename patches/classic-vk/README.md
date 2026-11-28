@@ -29,6 +29,7 @@ Applies to tx00100xt/SeriousSamClassic-VK at the commit pinned in [`upstream.loc
 | 0046–0051 | Demo checkpoints for comparisons; RT particle pass raster parity, first-person chainsaw particles, particle census; `RgDrawFrameRasterizedParams` (gamma-space blending, depth behind refraction) for the SSTRE RTGL1 fork (TFE, TSE) | SSTRE (FXP, EXP-022); changes files ported from Serious-Engine-RT |
 | 0052–0058 | RT effect semantics: translucent brushes, additive effects (lightning), SE shading of effect models, effect census, storm shade scale for sun and sky, translucent model surfaces (TFE, TSE) | SSTRE (FXT, EXP-021); changes files ported from Serious-Engine-RT |
 | 0059–0060 | RT water medium from the camera sector content type (`srt_iUnderwaterMediumMode`, default 0) | SSTRE (FOG, EXP-027) |
+| 0061–0062 | SE1 fog and haze of the camera sector as RTGL1 distance fog (`srt_iLegacyFogMode`, default 0 = off) and its diagnostics; needs the SSTRE RTGL1 fork (`RgDrawFrameFogParams`, `patches/rtgl1` 0010) (TFE, TSE) | SSTRE (FOGA) |
 
 ## Code from the secondary upstream (ADR-0008 amendment A1)
 

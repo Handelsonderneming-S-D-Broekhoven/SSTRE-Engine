@@ -1,0 +1,495 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 21:37:59 +0100
+Subject: [PATCH] rt(fog): srt_iLegacyFogMode maps SE1 fog/haze to RTGL1
+ distance fog (TFE+TSE)
+
+The fog and haze of the sector the camera is in (first zoning sector that
+contains the camera, as CRenderer::SetupFogAndHaze) are passed as
+RgDrawFrameFogParams layers in SE1 raster order (fog, then haze):
+- fog: colour/alpha, attenuation type, density, far as distance end,
+  layer H1..H2 along the fog direction with the graduation type/parameter;
+- haze: colour/alpha, attenuation type, density, near/far.
+Colours are converted from gamma 2.2 to linear. Distances are view depth,
+as in the raster LUTs.
+
+srt_iLegacyFogMode: 0 = off (default, previous behaviour), 1 = fog and haze.
+Independent of the per-world tuning haze flag (water medium) and of
+srt_iUnderwaterMediumMode. Needs the RTGL1 build with RgDrawFrameFogParams.
+
+(from m01/foga b242cec8)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Engine/Raytracing/RTModelCulling.cpp      | 48 ++++++++++++++++
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     | 55 +++++++++++++++++++
+ SamTFE/Sources/Engine/Raytracing/Scene.cpp    | 24 ++++++++
+ SamTFE/Sources/Engine/Raytracing/Scene.h      | 11 ++++
+ .../Engine/Raytracing/RTModelCulling.cpp      | 48 ++++++++++++++++
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     | 55 +++++++++++++++++++
+ SamTSE/Sources/Engine/Raytracing/Scene.cpp    | 24 ++++++++
+ SamTSE/Sources/Engine/Raytracing/Scene.h      | 11 ++++
+ 8 files changed, 276 insertions(+)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp b/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp
+index a9d3d5c0889843452a2b9a56eafa18f5df7ec298..1fe1e66d1cde0478e739d3c52df27cc43aceb620 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp
+@@ -339,6 +339,53 @@ static void RT_CheckViewerInHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+ }
+ 
+ 
++
++// SSTRE: fog and haze of the sector the camera is in, as SE1 raster uses them
++// (RenCache.cpp, CRenderer::SetupFogAndHaze): the first such sector wins.
++// Independent of the per-world tuning haze flag, which controls the water medium only.
++static void RT_CheckViewerFogHaze(CBrushSector &bsc, SSRT::Scene *pScene)
++{
++  if (pScene->GetViewerFog() != nullptr && pScene->GetViewerHaze() != nullptr)
++  {
++    return;
++  }
++
++  if (!(bsc.bsc_pbmBrushMip->bm_pbrBrush->br_penEntity->en_ulFlags & ENF_ZONING))
++  {
++    return;
++  }
++
++  const auto &vCameraPos = FLOATtoDOUBLE(pScene->GetCameraPosition());
++  if (bsc.bsc_bspBSPTree.TestSphere(vCameraPos, 0.01) < 0)
++  {
++    return;
++  }
++
++  CEntity *penBrush = bsc.bsc_pbmBrushMip->bm_pbrBrush->br_penEntity;
++
++  if (pScene->GetViewerFog() == nullptr)
++  {
++    CFogParameters fp;
++    if (penBrush->GetFog(bsc.GetFogType(), fp))
++    {
++      pScene->SetViewerFog(fp);
++    }
++  }
++
++  if (pScene->GetViewerHaze() == nullptr)
++  {
++    const auto &mRot = pScene->GetCameraRotation();
++    FLOAT3D vCameraDir = -FLOAT3D(mRot(1, 3), mRot(2, 3), mRot(3, 3));
++
++    CHazeParameters hp;
++    if (penBrush->GetHaze(bsc.GetHazeType(), hp, vCameraDir))
++    {
++      pScene->SetViewerHaze(hp);
++    }
++  }
++}
++
++
+ static bool RT_IsZoningSectorThin(const CBrushSector &bsc)
+ {
+   FLOAT3D vSize = bsc.bsc_boxRelative.Size();
+@@ -376,6 +423,7 @@ static void RT_AddZoningSectorsAroundEntity(CEntity *pen, SSRT::Scene *pScene)
+         // RT: while iterating for sectors viewer is in, check if it's in haze
+         RT_CheckViewerInHaze(*pbsc, pScene);
+         RT_CheckViewerUnderwater(*pbsc, pScene);
++        RT_CheckViewerFogHaze(*pbsc, pScene);
+       }
+     ENDFOR
+   }
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index 1afa334a018668eabee8ff12bbca2a2b7b3015ee..00a4521f0450e30817a2e952c20dcd31802e0d9b 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -42,6 +42,9 @@ static INDEX srt_bRasterGammaBlend = 1;
+ // depth test against the surface seen through refractive geometry (water, glass);
+ // off by default until a water/glass repro shows it better (EXP-022)
+ static INDEX srt_bRasterDepthBehindRefraction = 0;
++// SSTRE: SE1 fog/haze of the camera sector as RTGL1 distance fog (RgDrawFrameFogParams).
++// 0 = off (previous behaviour), 1 = fog and haze
++static INDEX srt_iLegacyFogMode = 0;
+ 
+ 
+ void SSRT::SSRTMain::InitShellVariables()
+@@ -190,6 +193,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   RT_Particle_DeclareShellSymbols(); // SSTRE (POC-84)
+   _pShell->DeclareSymbol("user INDEX srt_bRasterGammaBlend;", &srt_bRasterGammaBlend);
+   _pShell->DeclareSymbol("user INDEX srt_bRasterDepthBehindRefraction;", &srt_bRasterDepthBehindRefraction);
++  _pShell->DeclareSymbol("user INDEX srt_iLegacyFogMode;", &srt_iLegacyFogMode);
+ 
+   _pShell->DeclareSymbol("           user FLOAT srt_vAnimatedSunTargetEuler[3];", &_srtGlobals.srt_vAnimatedSunTargetEuler);
+   _pShell->DeclareSymbol("           user INDEX srt_bAnimatedSunRestart;", &_srtGlobals.srt_bAnimatedSunRestart);
+@@ -743,6 +747,57 @@ void SSRT::SSRTMain::EndFrame()
+   rasterParams.blendInGammaSpace = !!srt_bRasterGammaBlend;
+   rasterParams.depthBehindRefraction = !!srt_bRasterDepthBehindRefraction;
+   frameInfo.pRasterizedParams = &rasterParams;
++
++  // SSTRE: legacy fog and haze, applied in the order of SE1 raster (fog, then haze)
++  RgFogLayer fogLayers[RG_MAX_FOG_LAYERS] = {};
++  RgDrawFrameFogParams fogParams = {};
++  fogParams.pLayers = fogLayers;
++  if (srt_iLegacyFogMode > 0 && currentScene != nullptr && wasWorldProcessed)
++  {
++    // SE1 colours are gamma-encoded; RTGL1 takes linear colour
++    const auto setColor = [](RgFogLayer &l, COLOR col)
++    {
++      UBYTE r, g, b, a;
++      ColorToRGBA(col, r, g, b, a);
++      l.color = { powf(r / 255.0f, 2.2f), powf(g / 255.0f, 2.2f), powf(b / 255.0f, 2.2f) };
++      l.maxOpacity = a / 255.0f;
++    };
++    const auto toFunction = [](AttenuationType at)
++    {
++      return at == AT_EXP ? RG_FOG_FUNCTION_EXP : at == AT_EXP2 ? RG_FOG_FUNCTION_EXP2 : RG_FOG_FUNCTION_LINEAR;
++    };
++
++    if (const CFogParameters *fp = currentScene->GetViewerFog())
++    {
++      RgFogLayer &l = fogLayers[fogParams.layerCount++];
++      setColor(l, fp->fp_colColor);
++      l.function = toFunction(fp->fp_atType);
++      l.density = fp->fp_fDensity;
++      l.distanceStart = 0.0f;
++      l.distanceEnd = fp->fp_fFar;
++      l.radialDistance = RG_FALSE;
++      l.heightMode = fp->fp_fgtType == FGT_LINEAR ? RG_FOG_HEIGHT_MODE_LAYER_LINEAR :
++                     fp->fp_fgtType == FGT_EXP    ? RG_FOG_HEIGHT_MODE_LAYER_EXP :
++                                                    RG_FOG_HEIGHT_MODE_LAYER_CONSTANT;
++      l.heightUpVector = { fp->fp_vFogDir(1), fp->fp_vFogDir(2), fp->fp_vFogDir(3) };
++      l.heightBottom = fp->fp_fH1;
++      l.heightTop = fp->fp_fH2;
++      l.heightGraduation = fp->fp_fGraduation;
++    }
++
++    if (const CHazeParameters *hp = currentScene->GetViewerHaze())
++    {
++      RgFogLayer &l = fogLayers[fogParams.layerCount++];
++      setColor(l, hp->hp_colColor);
++      l.function = toFunction(hp->hp_atType);
++      l.density = hp->hp_fDensity;
++      l.distanceStart = hp->hp_fNear;
++      l.distanceEnd = hp->hp_fFar;
++      l.radialDistance = RG_FALSE;
++      l.heightMode = RG_FOG_HEIGHT_MODE_NONE;
++    }
++  }
++  frameInfo.pFogParams = fogParams.layerCount > 0 ? &fogParams : nullptr;
+   frameInfo.postEffectParams.pCRT = &crtParams;
+   
+   memcpy(frameInfo.view,        worldRenderInfo.viewMatrix,       16 * sizeof(float));
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.cpp b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+index 5899cb8229bf240be7734aa65d3ebb2483104c15..2165dbe4967213d5abe7158c0aa5eba4c052610c 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+@@ -89,6 +89,8 @@ void SSRT::Scene::Update(const CWorldRenderingInfo &info)
+ 
+   isCameraInHaze = false;
+   isCameraUnderwater = false;
++  hasViewerFog = false;
++  hasViewerHaze = false;
+ 
+   // clear previous data
+   sphLights.clear();
+@@ -500,6 +502,28 @@ void SSRT::Scene::SetCameraIsInHaze()
+   isCameraInHaze = true;
+ }
+ 
++void SSRT::Scene::SetViewerFog(const CFogParameters &fp)
++{
++  viewerFog = fp;
++  hasViewerFog = true;
++}
++
++void SSRT::Scene::SetViewerHaze(const CHazeParameters &hp)
++{
++  viewerHaze = hp;
++  hasViewerHaze = true;
++}
++
++const CFogParameters *SSRT::Scene::GetViewerFog() const
++{
++  return hasViewerFog ? &viewerFog : nullptr;
++}
++
++const CHazeParameters *SSRT::Scene::GetViewerHaze() const
++{
++  return hasViewerHaze ? &viewerHaze : nullptr;
++}
++
+ void SSRT::Scene::ProcessFirstPersonModel(const CFirstPersonModelInfo &info, ULONG entityId)
+ {
+   RT_AddFirstPersonModel(info.modelObject, info.renderModel, entityId, info.fovH, info.nearClip, this);
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.h b/SamTFE/Sources/Engine/Raytracing/Scene.h
+index d072dada6e047f1a9ee938e1f43a1b6270c41a92..68e987f0e7239aa397f65b8b896b663227769632 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.h
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.h
+@@ -23,6 +23,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include "SceneBrushes.h"
+ #include "CustomInfo.h"
+ 
++#include <Engine/Graphics/Fog.h>
++
+ namespace SSRT
+ {
+ 
+@@ -48,6 +50,9 @@ public:
+   void UpdateBrushTexCoords(const CUpdateTexCoordsInfo &info);
+   void AddWarpPortal(CEntity *penBrush, INDEX iMirrorType);
+   void SetCameraIsInHaze();
++  // SSTRE: fog / haze of the sector the camera is in (srt_iLegacyFogMode)
++  void SetViewerFog(const CFogParameters &fp);
++  void SetViewerHaze(const CHazeParameters &hp);
+ 
+   CEntity *GetViewerEntity() const;
+   ULONG GetViewerEntityID() const;
+@@ -76,6 +81,8 @@ public:
+   void SetCameraIsUnderwater();
+   // mode: srt_iUnderwaterMediumMode
+   bool IsCameraInWaterMedium(INDEX iMode) const;
++  const CFogParameters *GetViewerFog() const;
++  const CHazeParameters *GetViewerHaze() const;
+   static bool IsBrushMovable(CEntity *penBrush);
+ 
+   const CustomInfo *GetCustomInfo() const;
+@@ -138,6 +145,10 @@ private:
+ 
+   bool              isCameraInHaze;
+   bool              isCameraUnderwater;
++  bool              hasViewerFog;
++  bool              hasViewerHaze;
++  CFogParameters    viewerFog;
++  CHazeParameters   viewerHaze;
+ 
+   // Scene light sources, cleaned up by the end of a frame
+   std::vector<CSphereLight>         sphLights;
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp b/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp
+index a9d3d5c0889843452a2b9a56eafa18f5df7ec298..1fe1e66d1cde0478e739d3c52df27cc43aceb620 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp
+@@ -339,6 +339,53 @@ static void RT_CheckViewerInHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+ }
+ 
+ 
++
++// SSTRE: fog and haze of the sector the camera is in, as SE1 raster uses them
++// (RenCache.cpp, CRenderer::SetupFogAndHaze): the first such sector wins.
++// Independent of the per-world tuning haze flag, which controls the water medium only.
++static void RT_CheckViewerFogHaze(CBrushSector &bsc, SSRT::Scene *pScene)
++{
++  if (pScene->GetViewerFog() != nullptr && pScene->GetViewerHaze() != nullptr)
++  {
++    return;
++  }
++
++  if (!(bsc.bsc_pbmBrushMip->bm_pbrBrush->br_penEntity->en_ulFlags & ENF_ZONING))
++  {
++    return;
++  }
++
++  const auto &vCameraPos = FLOATtoDOUBLE(pScene->GetCameraPosition());
++  if (bsc.bsc_bspBSPTree.TestSphere(vCameraPos, 0.01) < 0)
++  {
++    return;
++  }
++
++  CEntity *penBrush = bsc.bsc_pbmBrushMip->bm_pbrBrush->br_penEntity;
++
++  if (pScene->GetViewerFog() == nullptr)
++  {
++    CFogParameters fp;
++    if (penBrush->GetFog(bsc.GetFogType(), fp))
++    {
++      pScene->SetViewerFog(fp);
++    }
++  }
++
++  if (pScene->GetViewerHaze() == nullptr)
++  {
++    const auto &mRot = pScene->GetCameraRotation();
++    FLOAT3D vCameraDir = -FLOAT3D(mRot(1, 3), mRot(2, 3), mRot(3, 3));
++
++    CHazeParameters hp;
++    if (penBrush->GetHaze(bsc.GetHazeType(), hp, vCameraDir))
++    {
++      pScene->SetViewerHaze(hp);
++    }
++  }
++}
++
++
+ static bool RT_IsZoningSectorThin(const CBrushSector &bsc)
+ {
+   FLOAT3D vSize = bsc.bsc_boxRelative.Size();
+@@ -376,6 +423,7 @@ static void RT_AddZoningSectorsAroundEntity(CEntity *pen, SSRT::Scene *pScene)
+         // RT: while iterating for sectors viewer is in, check if it's in haze
+         RT_CheckViewerInHaze(*pbsc, pScene);
+         RT_CheckViewerUnderwater(*pbsc, pScene);
++        RT_CheckViewerFogHaze(*pbsc, pScene);
+       }
+     ENDFOR
+   }
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index 1afa334a018668eabee8ff12bbca2a2b7b3015ee..00a4521f0450e30817a2e952c20dcd31802e0d9b 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -42,6 +42,9 @@ static INDEX srt_bRasterGammaBlend = 1;
+ // depth test against the surface seen through refractive geometry (water, glass);
+ // off by default until a water/glass repro shows it better (EXP-022)
+ static INDEX srt_bRasterDepthBehindRefraction = 0;
++// SSTRE: SE1 fog/haze of the camera sector as RTGL1 distance fog (RgDrawFrameFogParams).
++// 0 = off (previous behaviour), 1 = fog and haze
++static INDEX srt_iLegacyFogMode = 0;
+ 
+ 
+ void SSRT::SSRTMain::InitShellVariables()
+@@ -190,6 +193,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   RT_Particle_DeclareShellSymbols(); // SSTRE (POC-84)
+   _pShell->DeclareSymbol("user INDEX srt_bRasterGammaBlend;", &srt_bRasterGammaBlend);
+   _pShell->DeclareSymbol("user INDEX srt_bRasterDepthBehindRefraction;", &srt_bRasterDepthBehindRefraction);
++  _pShell->DeclareSymbol("user INDEX srt_iLegacyFogMode;", &srt_iLegacyFogMode);
+ 
+   _pShell->DeclareSymbol("           user FLOAT srt_vAnimatedSunTargetEuler[3];", &_srtGlobals.srt_vAnimatedSunTargetEuler);
+   _pShell->DeclareSymbol("           user INDEX srt_bAnimatedSunRestart;", &_srtGlobals.srt_bAnimatedSunRestart);
+@@ -743,6 +747,57 @@ void SSRT::SSRTMain::EndFrame()
+   rasterParams.blendInGammaSpace = !!srt_bRasterGammaBlend;
+   rasterParams.depthBehindRefraction = !!srt_bRasterDepthBehindRefraction;
+   frameInfo.pRasterizedParams = &rasterParams;
++
++  // SSTRE: legacy fog and haze, applied in the order of SE1 raster (fog, then haze)
++  RgFogLayer fogLayers[RG_MAX_FOG_LAYERS] = {};
++  RgDrawFrameFogParams fogParams = {};
++  fogParams.pLayers = fogLayers;
++  if (srt_iLegacyFogMode > 0 && currentScene != nullptr && wasWorldProcessed)
++  {
++    // SE1 colours are gamma-encoded; RTGL1 takes linear colour
++    const auto setColor = [](RgFogLayer &l, COLOR col)
++    {
++      UBYTE r, g, b, a;
++      ColorToRGBA(col, r, g, b, a);
++      l.color = { powf(r / 255.0f, 2.2f), powf(g / 255.0f, 2.2f), powf(b / 255.0f, 2.2f) };
++      l.maxOpacity = a / 255.0f;
++    };
++    const auto toFunction = [](AttenuationType at)
++    {
++      return at == AT_EXP ? RG_FOG_FUNCTION_EXP : at == AT_EXP2 ? RG_FOG_FUNCTION_EXP2 : RG_FOG_FUNCTION_LINEAR;
++    };
++
++    if (const CFogParameters *fp = currentScene->GetViewerFog())
++    {
++      RgFogLayer &l = fogLayers[fogParams.layerCount++];
++      setColor(l, fp->fp_colColor);
++      l.function = toFunction(fp->fp_atType);
++      l.density = fp->fp_fDensity;
++      l.distanceStart = 0.0f;
++      l.distanceEnd = fp->fp_fFar;
++      l.radialDistance = RG_FALSE;
++      l.heightMode = fp->fp_fgtType == FGT_LINEAR ? RG_FOG_HEIGHT_MODE_LAYER_LINEAR :
++                     fp->fp_fgtType == FGT_EXP    ? RG_FOG_HEIGHT_MODE_LAYER_EXP :
++                                                    RG_FOG_HEIGHT_MODE_LAYER_CONSTANT;
++      l.heightUpVector = { fp->fp_vFogDir(1), fp->fp_vFogDir(2), fp->fp_vFogDir(3) };
++      l.heightBottom = fp->fp_fH1;
++      l.heightTop = fp->fp_fH2;
++      l.heightGraduation = fp->fp_fGraduation;
++    }
++
++    if (const CHazeParameters *hp = currentScene->GetViewerHaze())
++    {
++      RgFogLayer &l = fogLayers[fogParams.layerCount++];
++      setColor(l, hp->hp_colColor);
++      l.function = toFunction(hp->hp_atType);
++      l.density = hp->hp_fDensity;
++      l.distanceStart = hp->hp_fNear;
++      l.distanceEnd = hp->hp_fFar;
++      l.radialDistance = RG_FALSE;
++      l.heightMode = RG_FOG_HEIGHT_MODE_NONE;
++    }
++  }
++  frameInfo.pFogParams = fogParams.layerCount > 0 ? &fogParams : nullptr;
+   frameInfo.postEffectParams.pCRT = &crtParams;
+   
+   memcpy(frameInfo.view,        worldRenderInfo.viewMatrix,       16 * sizeof(float));
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.cpp b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+index 5899cb8229bf240be7734aa65d3ebb2483104c15..2165dbe4967213d5abe7158c0aa5eba4c052610c 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+@@ -89,6 +89,8 @@ void SSRT::Scene::Update(const CWorldRenderingInfo &info)
+ 
+   isCameraInHaze = false;
+   isCameraUnderwater = false;
++  hasViewerFog = false;
++  hasViewerHaze = false;
+ 
+   // clear previous data
+   sphLights.clear();
+@@ -500,6 +502,28 @@ void SSRT::Scene::SetCameraIsInHaze()
+   isCameraInHaze = true;
+ }
+ 
++void SSRT::Scene::SetViewerFog(const CFogParameters &fp)
++{
++  viewerFog = fp;
++  hasViewerFog = true;
++}
++
++void SSRT::Scene::SetViewerHaze(const CHazeParameters &hp)
++{
++  viewerHaze = hp;
++  hasViewerHaze = true;
++}
++
++const CFogParameters *SSRT::Scene::GetViewerFog() const
++{
++  return hasViewerFog ? &viewerFog : nullptr;
++}
++
++const CHazeParameters *SSRT::Scene::GetViewerHaze() const
++{
++  return hasViewerHaze ? &viewerHaze : nullptr;
++}
++
+ void SSRT::Scene::ProcessFirstPersonModel(const CFirstPersonModelInfo &info, ULONG entityId)
+ {
+   RT_AddFirstPersonModel(info.modelObject, info.renderModel, entityId, info.fovH, info.nearClip, this);
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.h b/SamTSE/Sources/Engine/Raytracing/Scene.h
+index d072dada6e047f1a9ee938e1f43a1b6270c41a92..68e987f0e7239aa397f65b8b896b663227769632 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.h
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.h
+@@ -23,6 +23,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include "SceneBrushes.h"
+ #include "CustomInfo.h"
+ 
++#include <Engine/Graphics/Fog.h>
++
+ namespace SSRT
+ {
+ 
+@@ -48,6 +50,9 @@ public:
+   void UpdateBrushTexCoords(const CUpdateTexCoordsInfo &info);
+   void AddWarpPortal(CEntity *penBrush, INDEX iMirrorType);
+   void SetCameraIsInHaze();
++  // SSTRE: fog / haze of the sector the camera is in (srt_iLegacyFogMode)
++  void SetViewerFog(const CFogParameters &fp);
++  void SetViewerHaze(const CHazeParameters &hp);
+ 
+   CEntity *GetViewerEntity() const;
+   ULONG GetViewerEntityID() const;
+@@ -76,6 +81,8 @@ public:
+   void SetCameraIsUnderwater();
+   // mode: srt_iUnderwaterMediumMode
+   bool IsCameraInWaterMedium(INDEX iMode) const;
++  const CFogParameters *GetViewerFog() const;
++  const CHazeParameters *GetViewerHaze() const;
+   static bool IsBrushMovable(CEntity *penBrush);
+ 
+   const CustomInfo *GetCustomInfo() const;
+@@ -138,6 +145,10 @@ private:
+ 
+   bool              isCameraInHaze;
+   bool              isCameraUnderwater;
++  bool              hasViewerFog;
++  bool              hasViewerHaze;
++  CFogParameters    viewerFog;
++  CHazeParameters   viewerHaze;
+ 
+   // Scene light sources, cleaned up by the end of a frame
+   std::vector<CSphereLight>         sphLights;
