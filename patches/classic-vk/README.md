@@ -30,6 +30,7 @@ Applies to tx00100xt/SeriousSamClassic-VK at the commit pinned in [`upstream.loc
 | 0052–0058 | RT effect semantics: translucent brushes, additive effects (lightning), SE shading of effect models, effect census, storm shade scale for sun and sky, translucent model surfaces (TFE, TSE) | SSTRE (FXT, EXP-021); changes files ported from Serious-Engine-RT |
 | 0059–0060 | RT water medium from the camera sector content type (`srt_iUnderwaterMediumMode`, default 0) | SSTRE (FOG, EXP-027) |
 | 0061–0062 | SE1 fog and haze of the camera sector as RTGL1 distance fog (`srt_iLegacyFogMode`, default 0 = off) and its diagnostics; needs the SSTRE RTGL1 fork (`RgDrawFrameFogParams`, `patches/rtgl1` 0010) (TFE, TSE) | SSTRE (FOGA) |
+| 0063–0064 | RT exposure modes (`srt_iExposureMode`: auto, fixed, clamped auto around `srt_fExposureFixed`); Preview3 default 2 (clamped), fixed -1, clamp 1 (TFE, TSE) | SSTRE (LIGHT3, EXP-020c; default: lead decision) |
 
 ## Code from the secondary upstream (ADR-0008 amendment A1)
 
