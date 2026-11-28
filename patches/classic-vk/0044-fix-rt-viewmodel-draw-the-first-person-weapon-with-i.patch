@@ -1,0 +1,848 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 19:46:07 +0100
+Subject: [PATCH] fix(rt,viewmodel): draw the first-person weapon with its own
+ projection (tfe,tse)
+
+Under RT the weapon was placed in world space in front of the camera and
+traced with the world camera: it got the world FOV (90 * adjuster, 103.5
+deg at 16:9) instead of its own wpn_fFOV (23..73.5 deg * adjuster), had no
+front clip (wpn_fClip) and no depth-range separation. Result: the weapon is
+drawn up to ~5x too small (arm ends and stocks visible) and pokes into walls.
+CFirstPersonModelInfo.fovH was filled from _aprProjection, which RT never
+sets up, and was never read.
+
+BeginModelRenderingView() now records the weapon projection under RT and
+RT_AddFirstPersonModel() maps the weapon's camera-space geometry so that
+the world camera shows it as the weapon projection would: z / k with
+k = tan(worldFOV/2) / tan(weaponFOV/2) (exact per vertex), an optional
+uniform pull towards the camera (srt_fViewmodelDepthScale, default 1), and
+CPU clipping at the weapon's front clip. World-space normals of the
+unmodified weapon are passed (also where RTGL1 generated them), so the
+weapon's shading keeps its directions. Cvars: srt_bViewmodelProjection,
+srt_bViewmodelNearClip (default 1), srt_fViewmodelDepthScale.
+
+(from m01/wpn d6deca8a)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Models/RenderModel.cpp  |  18 +-
+ SamTFE/Sources/Engine/Raytracing/RTModels.cpp | 227 +++++++++++++++++-
+ .../Sources/Engine/Raytracing/RTProcessing.h  |   2 +-
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     |   6 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |   4 +
+ .../Sources/Engine/Raytracing/SSRTObjects.h   |   4 +-
+ SamTFE/Sources/Engine/Raytracing/Scene.cpp    |   2 +-
+ SamTFE/Sources/Engine/Raytracing/Scene.h      |   2 +
+ SamTSE/Sources/Engine/Models/RenderModel.cpp  |  18 +-
+ SamTSE/Sources/Engine/Raytracing/RTModels.cpp | 227 +++++++++++++++++-
+ .../Sources/Engine/Raytracing/RTProcessing.h  |   2 +-
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     |   6 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |   4 +
+ .../Sources/Engine/Raytracing/SSRTObjects.h   |   4 +-
+ SamTSE/Sources/Engine/Raytracing/Scene.cpp    |   2 +-
+ SamTSE/Sources/Engine/Raytracing/Scene.h      |   2 +
+ 16 files changed, 518 insertions(+), 12 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Models/RenderModel.cpp b/SamTFE/Sources/Engine/Models/RenderModel.cpp
+index caf539e40acdb1f9e5e4627ed695bb107cebd422..9b2b15f1b3da2e3ffaef9ab4fdaad6cf85dff4a6 100644
+--- a/SamTFE/Sources/Engine/Models/RenderModel.cpp
++++ b/SamTFE/Sources/Engine/Models/RenderModel.cpp
+@@ -54,11 +54,22 @@ static enum FPUPrecisionType _fpuOldPrecision;
+ 
+ 
+ // begin/end model rendering to screen
++// SSTRE: projection that the next first-person weapon is set up with under RT
++static BOOL  _bRTViewmodelProjection = FALSE;
++static FLOAT _fRTViewmodelFOV = 0.0f;
++static FLOAT _fRTViewmodelNear = 0.0f;
++
+ void BeginModelRenderingView( CAnyProjection3D &prProjection, CDrawPort *pdp)
+ {
+-  // ignore for RT
++  // ignore for RT, but remember the weapon's own projection (FOV, front clip)
+   if (_pGfx->gl_eCurrentAPI == GAT_RT)
+   {
++    _bRTViewmodelProjection = prProjection.IsPerspective();
++    if (_bRTViewmodelProjection) {
++      const CPerspectiveProjection3D &ppr = (const CPerspectiveProjection3D &)*prProjection;
++      _fRTViewmodelFOV  = ppr.FOVR();
++      _fRTViewmodelNear = ppr.FrontClipDistanceR();
++    }
+     return;
+   }
+ 
+@@ -485,7 +496,10 @@ void CModelObject::SetupModelRendering( CRenderModel &rm)
+       SSRT::CFirstPersonModelInfo fpInfo = {};
+       fpInfo.modelObject = this;
+       fpInfo.renderModel = &rm;
+-      fpInfo.fovH = ((CPerspectiveProjection3D &)_aprProjection).FOVR();
++      // SSTRE: _aprProjection is not set up under RT; use the projection recorded
++      // by BeginModelRenderingView() for this weapon
++      fpInfo.fovH     = _bRTViewmodelProjection ? _fRTViewmodelFOV  : -1.0f;
++      fpInfo.nearClip = _bRTViewmodelProjection ? _fRTViewmodelNear : 0.0f;
+ 
+       // RenderModel(..) will be executed there
+       _pGfx->gl_SSRT->ProcessFirstPersonModel(fpInfo);
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+index facb27b5c98052d20cfba0b54d31c3107fb6dbbf..6f2b88b947733144e34928d9b8539d3f7882e0f6 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -30,6 +30,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include "RTProcessing.h"
+ #include "SSRTGlobals.h"
+ 
++#include <vector>
++
+ 
+ 
+ extern SSRT::SSRTGlobals _srtGlobals;
+@@ -190,6 +192,205 @@ static void RT_PrepareRotation(const CRenderModel &rm, const FLOAT3D &viewerPos,
+ }
+ 
+ 
++// SSTRE: viewmodel projection for the first-person weapon.
++// The raster path draws the weapon with its own projection: wpn_fFOV (aspect-corrected),
++// front clip wpn_fClip and depth range [0, 0.1]. RTGL1 has one camera, so the weapon's
++// camera-space geometry is mapped so that the world camera shows it exactly as the
++// weapon projection would: x,y are kept, z is divided by k = tan(worldFOV/2)/tan(weaponFOV/2)
++// (same screen position for every vertex), optionally all three are scaled by
++// srt_fViewmodelDepthScale (pulls the weapon towards the camera, image unchanged).
++// Geometry nearer than the weapon's front clip is clipped away, like in raster.
++// Normals are kept as for the unmodified weapon, so shading does not change.
++struct RT_ViewmodelState
++{
++  bool          active;
++  FLOAT         lateralScale;
++  FLOAT         depthScale;
++  FLOAT         nearClip;
++  FLOAT3D       camPos;
++  FLOATmatrix3D camRot;   // columns are camera axes in world space
++};
++static RT_ViewmodelState RT_Viewmodel = {};
++
++static std::vector<FLOAT3D>     RT_avViewmodelPos;
++static std::vector<FLOAT3D>     RT_avViewmodelNor;
++static std::vector<GFXTexCoord> RT_atexViewmodel;
++static std::vector<GFXVertex>   RT_avtxViewmodel;
++static std::vector<GFXNormal>   RT_anorViewmodel;
++static std::vector<INDEX>       RT_aiViewmodel;
++
++static inline FLOAT3D RT_MulMV(const FLOATmatrix3D &m, const FLOAT3D &v)
++{
++  return FLOAT3D(m(1, 1) * v(1) + m(1, 2) * v(2) + m(1, 3) * v(3),
++                 m(2, 1) * v(1) + m(2, 2) * v(2) + m(2, 3) * v(3),
++                 m(3, 1) * v(1) + m(3, 2) * v(2) + m(3, 3) * v(3));
++}
++
++static inline FLOAT3D RT_MulMtV(const FLOATmatrix3D &m, const FLOAT3D &v)
++{
++  return FLOAT3D(m(1, 1) * v(1) + m(2, 1) * v(2) + m(3, 1) * v(3),
++                 m(1, 2) * v(1) + m(2, 2) * v(2) + m(3, 2) * v(3),
++                 m(1, 3) * v(1) + m(2, 3) * v(2) + m(3, 3) * v(3));
++}
++
++static inline FLOAT3D RT_SafeNormalize(const FLOAT3D &v)
++{
++  const FLOAT l = v.Length();
++  return l > 1e-12f ? v / l : FLOAT3D(0, 0, 1);
++}
++
++// add a vertex on the edge a-b where the camera depth crosses the clip distance
++static INDEX RT_ViewmodelEdgeVertex(INDEX a, INDEX b, FLOAT fClip, bool hasUV)
++{
++  const FLOAT da = -RT_avViewmodelPos[a](3);
++  const FLOAT db = -RT_avViewmodelPos[b](3);
++  const FLOAT t = (da - fClip) / (da - db);
++  const FLOAT3D p = RT_avViewmodelPos[a] + (RT_avViewmodelPos[b] - RT_avViewmodelPos[a]) * t;
++  const FLOAT3D n = RT_SafeNormalize(RT_avViewmodelNor[a] + (RT_avViewmodelNor[b] - RT_avViewmodelNor[a]) * t);
++  RT_avViewmodelPos.push_back(p);
++  RT_avViewmodelNor.push_back(n);
++  if (hasUV)
++  {
++    GFXTexCoord uv;
++    uv.st.s = Lerp(RT_atexViewmodel[a].st.s, RT_atexViewmodel[b].st.s, t);
++    uv.st.t = Lerp(RT_atexViewmodel[a].st.t, RT_atexViewmodel[b].st.t, t);
++    RT_atexViewmodel.push_back(uv);
++  }
++  return (INDEX)RT_avViewmodelPos.size() - 1;
++}
++
++// returns false if nothing of the part is left
++static bool RT_ApplyViewmodelProjection(SSRT::CModelGeometry &g)
++{
++  const RT_ViewmodelState &s = RT_Viewmodel;
++  const INDEX ctVtx = g.vertexCount;
++  const INDEX ctIdx = g.indexCount - g.indexCount % 3;
++  const bool hasUV = g.texCoordLayers[0] != nullptr;
++  const bool needNormals = !g.isRasterized;
++
++  RT_avViewmodelPos.resize(ctVtx);
++  RT_avViewmodelNor.resize(ctVtx);
++  RT_atexViewmodel.resize(hasUV ? ctVtx : 0);
++  RT_aiViewmodel.clear();
++
++  // model space -> camera space of the world camera (the weapon's own view space)
++  for (INDEX i = 0; i < ctVtx; i++)
++  {
++    const FLOAT3D p(g.vertices[i].x, g.vertices[i].y, g.vertices[i].z);
++    RT_avViewmodelPos[i] = RT_MulMtV(s.camRot, RT_MulMV(g.absRotation, p) + g.absPosition - s.camPos);
++    if (hasUV) { RT_atexViewmodel[i] = g.texCoordLayers[0][i]; }
++  }
++
++  // world-space normals of the unmodified weapon
++  if (needNormals)
++  {
++    if (g.normals != nullptr)
++    {
++      for (INDEX i = 0; i < ctVtx; i++)
++      {
++        const FLOAT3D n(g.normals[i].nx, g.normals[i].ny, g.normals[i].nz);
++        RT_avViewmodelNor[i] = RT_SafeNormalize(RT_MulMV(g.absRotation, n));
++      }
++    }
++    else
++    {
++      // same as RTGL1's GEOM_INST_FLAG_GENERATE_NORMALS: face normal from local
++      // positions, the last triangle that uses a vertex wins
++      const FLOAT fSign = g.invertedNormals ? -1.0f : 1.0f;
++      for (INDEX i = 0; i < ctVtx; i++) { RT_avViewmodelNor[i] = FLOAT3D(0, 0, 1); }
++      for (INDEX t = 0; t < ctIdx; t += 3)
++      {
++        const INDEX i0 = g.indices[t], i1 = g.indices[t + 1], i2 = g.indices[t + 2];
++        const FLOAT3D p0(g.vertices[i0].x, g.vertices[i0].y, g.vertices[i0].z);
++        const FLOAT3D p1(g.vertices[i1].x, g.vertices[i1].y, g.vertices[i1].z);
++        const FLOAT3D p2(g.vertices[i2].x, g.vertices[i2].y, g.vertices[i2].z);
++        const FLOAT3D n = RT_SafeNormalize(RT_MulMV(g.absRotation, ((p1 - p0) * (p2 - p0)) * fSign));
++        RT_avViewmodelNor[i0] = n; RT_avViewmodelNor[i1] = n; RT_avViewmodelNor[i2] = n;
++      }
++    }
++  }
++
++  // front clip of the weapon projection (camera looks along -z)
++  const FLOAT fClip = s.nearClip;
++  for (INDEX t = 0; t < ctIdx; t += 3)
++  {
++    const INDEX tri[3] = { g.indices[t], g.indices[t + 1], g.indices[t + 2] };
++    if (fClip <= 0.0f)
++    {
++      RT_aiViewmodel.push_back(tri[0]); RT_aiViewmodel.push_back(tri[1]); RT_aiViewmodel.push_back(tri[2]);
++      continue;
++    }
++    bool in[3];
++    INDEX ctIn = 0;
++    for (INDEX k = 0; k < 3; k++)
++    {
++      in[k] = -RT_avViewmodelPos[tri[k]](3) >= fClip;
++      ctIn += in[k] ? 1 : 0;
++    }
++    if (ctIn == 3)
++    {
++      RT_aiViewmodel.push_back(tri[0]); RT_aiViewmodel.push_back(tri[1]); RT_aiViewmodel.push_back(tri[2]);
++      continue;
++    }
++    if (ctIn == 0)
++    {
++      continue;
++    }
++    // Sutherland-Hodgman against one plane: 3 or 4 vertices, winding kept
++    INDEX poly[4];
++    INDEX ctPoly = 0;
++    for (INDEX k = 0; k < 3; k++)
++    {
++      const INDEX k1 = (k + 1) % 3;
++      if (in[k]) { poly[ctPoly++] = tri[k]; }
++      if (in[k] != in[k1]) { poly[ctPoly++] = RT_ViewmodelEdgeVertex(tri[k], tri[k1], fClip, hasUV); }
++    }
++    for (INDEX k = 1; k + 1 < ctPoly; k++)
++    {
++      RT_aiViewmodel.push_back(poly[0]); RT_aiViewmodel.push_back(poly[k]); RT_aiViewmodel.push_back(poly[k + 1]);
++    }
++  }
++
++  if (RT_aiViewmodel.empty())
++  {
++    return false;
++  }
++
++  // camera space -> world space relative to the camera, with the projection mapping
++  const INDEX ctOut = (INDEX)RT_avViewmodelPos.size();
++  RT_avtxViewmodel.resize(ctOut);
++  RT_anorViewmodel.resize(needNormals ? ctOut : 0);
++  for (INDEX i = 0; i < ctOut; i++)
++  {
++    const FLOAT3D &pc = RT_avViewmodelPos[i];
++    const FLOAT3D q(pc(1) * s.lateralScale, pc(2) * s.lateralScale, pc(3) * s.depthScale);
++    const FLOAT3D w = RT_MulMV(s.camRot, q);
++    GFXVertex &v = RT_avtxViewmodel[i];
++    memset(&v, 0, sizeof(v));
++    v.x = w(1); v.y = w(2); v.z = w(3);
++    if (needNormals)
++    {
++      GFXNormal &n = RT_anorViewmodel[i];
++      memset(&n, 0, sizeof(n));
++      n.nx = RT_avViewmodelNor[i](1); n.ny = RT_avViewmodelNor[i](2); n.nz = RT_avViewmodelNor[i](3);
++    }
++  }
++
++  g.absPosition = s.camPos;
++  g.absRotation = FLOATmatrix3D(0.0f);
++  g.absRotation(1, 1) = 1.0f; g.absRotation(2, 2) = 1.0f; g.absRotation(3, 3) = 1.0f;
++  g.vertexCount = ctOut;
++  g.vertices = RT_avtxViewmodel.data();
++  g.normals = needNormals ? RT_anorViewmodel.data() : nullptr;
++  // the sign is already applied to the generated normals; RTGL1 uses the flag only for generation
++  g.invertedNormals = false;
++  g.texCoordLayers[0] = hasUV ? RT_atexViewmodel.data() : nullptr;
++  g.indexCount = (INDEX)RT_aiViewmodel.size();
++  g.indices = RT_aiViewmodel.data();
++  return true;
++}
++
++
+ static void FlushModelInfo(ULONG entityID,
+                            CRenderModel &rm,
+                            CModelObject &mo,
+@@ -364,6 +565,13 @@ static void FlushModelInfo(ULONG entityID,
+   // ignore rasterized parts of first person viewer
+   bool isRasterizedFirstPerson = modelInfo.visibilityType == RG_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON_VIEWER && modelInfo.isRasterized;
+ 
++  // SSTRE: emulate the weapon's own projection
++  if (isFirstPersonWeapon && RT_Viewmodel.active && !RT_ApplyViewmodelProjection(modelInfo))
++  {
++    RT_ModelPartIndex++;
++    return;
++  }
++
+   if (!isRasterizedFirstPerson)
+   {
+     pScene->AddModel(modelInfo);
+@@ -1144,8 +1352,23 @@ void RT_AddModelEntity(CEntity *penModel, SSRT::Scene *pScene)
+ }
+ 
+ 
+-void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId, SSRT::Scene *scene)
++void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId, FLOAT fovH, FLOAT nearClip, SSRT::Scene *scene)
+ {
++  // SSTRE: viewmodel projection, see RT_ApplyViewmodelProjection
++  RT_Viewmodel.active = false;
++  const FLOAT fWorldFOV = scene->GetCurrentFOV();
++  if (_srtGlobals.srt_bViewmodelProjection && fovH > 0.5f && fovH < 179.0f && fWorldFOV > 0.5f && fWorldFOV < 179.0f)
++  {
++    const FLOAT k = tanf(RadAngle(fWorldFOV * 0.5f)) / tanf(RadAngle(fovH * 0.5f));
++    const FLOAT u = Clamp(_srtGlobals.srt_fViewmodelDepthScale, 0.05f, 1.0f);
++    RT_Viewmodel.lateralScale = u;
++    RT_Viewmodel.depthScale = u / k;
++    RT_Viewmodel.nearClip = _srtGlobals.srt_bViewmodelNearClip ? Max(nearClip, 0.0f) : 0.0f;
++    RT_Viewmodel.camPos = scene->GetCameraPosition();
++    RT_Viewmodel.camRot = scene->GetCameraRotation();
++    RT_Viewmodel.active = true;
++  }
++
+   RT_ModelPartIndex = 0;
+   RT_IsInvisibleEnemy = false;
+ 
+@@ -1205,6 +1428,8 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+   // RT: process a model with all its attachmnets
+   RT_RenderModel(entityId, *mo, *rm, false, attchPath, 0, scene);
+ 
++  RT_Viewmodel.active = false;
++
+   extern CStaticStackArray<CRenderModel> _armRenderModels;
+   _armRenderModels.PopAll();
+ }
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTProcessing.h b/SamTFE/Sources/Engine/Raytracing/RTProcessing.h
+index f5ae981309eaa97872c5bd847f002820d9b2ff33..0b5a9e78adea9d4dbcadecbd046be272c104a8a7 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTProcessing.h
++++ b/SamTFE/Sources/Engine/Raytracing/RTProcessing.h
+@@ -35,7 +35,7 @@ void RT_BrushProcessingClear();
+ void RT_PrintBrushPolygonInfo(SSRT::Scene *pScene);
+ 
+ void RT_AddModelEntity(CEntity *penModel, SSRT::Scene *pScene);
+-void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId, SSRT::Scene *pScene);
++void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId, FLOAT fovH, FLOAT nearClip, SSRT::Scene *pScene);
+ void RT_AddModelEntitiesAroundViewer(SSRT::Scene *pScene);
+ 
+ void RT_ProcessModelLights(CEntity *penModel, SSRT::Scene *pScene);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index f99ad48a09f27961904c608ea936d270e6d0ee51..f77052b4745eb1afe93a854edebb23d20c774315 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -88,6 +88,9 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIndirRoughnessSqrt;", &_srtGlobals.srt_bIndirRoughnessSqrt);
+ 
+   _pShell->DeclareSymbol("persistent user INDEX srt_bEnableViewerShadows;", &_srtGlobals.srt_bEnableViewerShadows);
++  _pShell->DeclareSymbol("persistent user INDEX srt_bViewmodelProjection;", &_srtGlobals.srt_bViewmodelProjection);
++  _pShell->DeclareSymbol("persistent user INDEX srt_bViewmodelNearClip;", &_srtGlobals.srt_bViewmodelNearClip);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fViewmodelDepthScale;", &_srtGlobals.srt_fViewmodelDepthScale);
+ 
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fSunIntensity;", &_srtGlobals.srt_fSunIntensity);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fSunSaturation;", &_srtGlobals.srt_fSunSaturation);
+@@ -211,6 +214,9 @@ void SSRT::SSRTMain::NormalizeShellVariables()
+   _srtGlobals.srt_fModelReflectiveRoughnessDefault = Clamp(_srtGlobals.srt_fModelReflectiveRoughnessDefault, 0.0f, 1.0f);
+ 
+   _srtGlobals.srt_bEnableViewerShadows = !!_srtGlobals.srt_bEnableViewerShadows;
++  _srtGlobals.srt_bViewmodelProjection = !!_srtGlobals.srt_bViewmodelProjection;
++  _srtGlobals.srt_bViewmodelNearClip = !!_srtGlobals.srt_bViewmodelNearClip;
++  _srtGlobals.srt_fViewmodelDepthScale = Clamp(_srtGlobals.srt_fViewmodelDepthScale, 0.05f, 1.0f);
+ 
+   _srtGlobals.srt_fSunIntensity = Max(_srtGlobals.srt_fSunIntensity, 0.0f);
+   _srtGlobals.srt_fSunSaturation = Max(_srtGlobals.srt_fSunSaturation, 0.0f);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 7e220b1e5c22d018752681304c94c4f04d9a7c66..ed973a0fcad3bc69b56f21ad7fdad01c147ea898 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -37,6 +37,10 @@ struct SSRTGlobals
+   INDEX srt_bPrintBrushPolygonInfo = 0;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
++  // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)
++  INDEX srt_bViewmodelProjection = 1;
++  INDEX srt_bViewmodelNearClip = 1;
++  FLOAT srt_fViewmodelDepthScale = 1.0f;
+   INDEX srt_bShowGradients = 0;
+   INDEX srt_bShowMotionVectors = 0;
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h b/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
+index 9980b20ffaaa385af426061cdf27c64f2e3a900c..8b1834c1ed54a93387a949efd9d0f1c23cc9821c 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
+@@ -218,8 +218,10 @@ struct CFirstPersonModelInfo
+ {
+   CModelObject    *modelObject;
+   CRenderModel    *renderModel;
+-  // overriden FOV for first person model
++  // horizontal FOV (degrees) of the weapon's own projection, <= 0 if unknown
+   float           fovH;
++  // front clip distance of the weapon's own projection
++  float           nearClip;
+ };
+ 
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.cpp b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+index d90a20b267d57b4959baf0a963f7b8e33fab1682..50c71a5843a509da1811d15e5224073569daa0b5 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+@@ -484,7 +484,7 @@ void SSRT::Scene::SetCameraIsInHaze()
+ 
+ void SSRT::Scene::ProcessFirstPersonModel(const CFirstPersonModelInfo &info, ULONG entityId)
+ {
+-  RT_AddFirstPersonModel(info.modelObject, info.renderModel, entityId, this);
++  RT_AddFirstPersonModel(info.modelObject, info.renderModel, entityId, info.fovH, info.nearClip, this);
+ }
+ 
+ void SSRT::Scene::ProcessBrushes()
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.h b/SamTFE/Sources/Engine/Raytracing/Scene.h
+index 0e66a8c6a95911ef821417d2bcd1aca439afb42d..7968fed26cf707bc12f6212b6f7a5d507e5bef28 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.h
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.h
+@@ -55,6 +55,8 @@ public:
+   // number of spherical lights uploaded this frame
+   size_t GetSphereLightCount() const { return sphLights.size(); }
+   const FLOATmatrix3D &GetCameraRotation() const;
++  // horizontal FOV (degrees) of the world camera
++  float GetCurrentFOV() const { return currentFOV; }
+ 
+   void ProcessFirstPersonModel(const CFirstPersonModelInfo &info, ULONG entityId);
+   void Update(const CWorldRenderingInfo &info);
+diff --git a/SamTSE/Sources/Engine/Models/RenderModel.cpp b/SamTSE/Sources/Engine/Models/RenderModel.cpp
+index caf539e40acdb1f9e5e4627ed695bb107cebd422..9b2b15f1b3da2e3ffaef9ab4fdaad6cf85dff4a6 100644
+--- a/SamTSE/Sources/Engine/Models/RenderModel.cpp
++++ b/SamTSE/Sources/Engine/Models/RenderModel.cpp
+@@ -54,11 +54,22 @@ static enum FPUPrecisionType _fpuOldPrecision;
+ 
+ 
+ // begin/end model rendering to screen
++// SSTRE: projection that the next first-person weapon is set up with under RT
++static BOOL  _bRTViewmodelProjection = FALSE;
++static FLOAT _fRTViewmodelFOV = 0.0f;
++static FLOAT _fRTViewmodelNear = 0.0f;
++
+ void BeginModelRenderingView( CAnyProjection3D &prProjection, CDrawPort *pdp)
+ {
+-  // ignore for RT
++  // ignore for RT, but remember the weapon's own projection (FOV, front clip)
+   if (_pGfx->gl_eCurrentAPI == GAT_RT)
+   {
++    _bRTViewmodelProjection = prProjection.IsPerspective();
++    if (_bRTViewmodelProjection) {
++      const CPerspectiveProjection3D &ppr = (const CPerspectiveProjection3D &)*prProjection;
++      _fRTViewmodelFOV  = ppr.FOVR();
++      _fRTViewmodelNear = ppr.FrontClipDistanceR();
++    }
+     return;
+   }
+ 
+@@ -485,7 +496,10 @@ void CModelObject::SetupModelRendering( CRenderModel &rm)
+       SSRT::CFirstPersonModelInfo fpInfo = {};
+       fpInfo.modelObject = this;
+       fpInfo.renderModel = &rm;
+-      fpInfo.fovH = ((CPerspectiveProjection3D &)_aprProjection).FOVR();
++      // SSTRE: _aprProjection is not set up under RT; use the projection recorded
++      // by BeginModelRenderingView() for this weapon
++      fpInfo.fovH     = _bRTViewmodelProjection ? _fRTViewmodelFOV  : -1.0f;
++      fpInfo.nearClip = _bRTViewmodelProjection ? _fRTViewmodelNear : 0.0f;
+ 
+       // RenderModel(..) will be executed there
+       _pGfx->gl_SSRT->ProcessFirstPersonModel(fpInfo);
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+index facb27b5c98052d20cfba0b54d31c3107fb6dbbf..6f2b88b947733144e34928d9b8539d3f7882e0f6 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -30,6 +30,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include "RTProcessing.h"
+ #include "SSRTGlobals.h"
+ 
++#include <vector>
++
+ 
+ 
+ extern SSRT::SSRTGlobals _srtGlobals;
+@@ -190,6 +192,205 @@ static void RT_PrepareRotation(const CRenderModel &rm, const FLOAT3D &viewerPos,
+ }
+ 
+ 
++// SSTRE: viewmodel projection for the first-person weapon.
++// The raster path draws the weapon with its own projection: wpn_fFOV (aspect-corrected),
++// front clip wpn_fClip and depth range [0, 0.1]. RTGL1 has one camera, so the weapon's
++// camera-space geometry is mapped so that the world camera shows it exactly as the
++// weapon projection would: x,y are kept, z is divided by k = tan(worldFOV/2)/tan(weaponFOV/2)
++// (same screen position for every vertex), optionally all three are scaled by
++// srt_fViewmodelDepthScale (pulls the weapon towards the camera, image unchanged).
++// Geometry nearer than the weapon's front clip is clipped away, like in raster.
++// Normals are kept as for the unmodified weapon, so shading does not change.
++struct RT_ViewmodelState
++{
++  bool          active;
++  FLOAT         lateralScale;
++  FLOAT         depthScale;
++  FLOAT         nearClip;
++  FLOAT3D       camPos;
++  FLOATmatrix3D camRot;   // columns are camera axes in world space
++};
++static RT_ViewmodelState RT_Viewmodel = {};
++
++static std::vector<FLOAT3D>     RT_avViewmodelPos;
++static std::vector<FLOAT3D>     RT_avViewmodelNor;
++static std::vector<GFXTexCoord> RT_atexViewmodel;
++static std::vector<GFXVertex>   RT_avtxViewmodel;
++static std::vector<GFXNormal>   RT_anorViewmodel;
++static std::vector<INDEX>       RT_aiViewmodel;
++
++static inline FLOAT3D RT_MulMV(const FLOATmatrix3D &m, const FLOAT3D &v)
++{
++  return FLOAT3D(m(1, 1) * v(1) + m(1, 2) * v(2) + m(1, 3) * v(3),
++                 m(2, 1) * v(1) + m(2, 2) * v(2) + m(2, 3) * v(3),
++                 m(3, 1) * v(1) + m(3, 2) * v(2) + m(3, 3) * v(3));
++}
++
++static inline FLOAT3D RT_MulMtV(const FLOATmatrix3D &m, const FLOAT3D &v)
++{
++  return FLOAT3D(m(1, 1) * v(1) + m(2, 1) * v(2) + m(3, 1) * v(3),
++                 m(1, 2) * v(1) + m(2, 2) * v(2) + m(3, 2) * v(3),
++                 m(1, 3) * v(1) + m(2, 3) * v(2) + m(3, 3) * v(3));
++}
++
++static inline FLOAT3D RT_SafeNormalize(const FLOAT3D &v)
++{
++  const FLOAT l = v.Length();
++  return l > 1e-12f ? v / l : FLOAT3D(0, 0, 1);
++}
++
++// add a vertex on the edge a-b where the camera depth crosses the clip distance
++static INDEX RT_ViewmodelEdgeVertex(INDEX a, INDEX b, FLOAT fClip, bool hasUV)
++{
++  const FLOAT da = -RT_avViewmodelPos[a](3);
++  const FLOAT db = -RT_avViewmodelPos[b](3);
++  const FLOAT t = (da - fClip) / (da - db);
++  const FLOAT3D p = RT_avViewmodelPos[a] + (RT_avViewmodelPos[b] - RT_avViewmodelPos[a]) * t;
++  const FLOAT3D n = RT_SafeNormalize(RT_avViewmodelNor[a] + (RT_avViewmodelNor[b] - RT_avViewmodelNor[a]) * t);
++  RT_avViewmodelPos.push_back(p);
++  RT_avViewmodelNor.push_back(n);
++  if (hasUV)
++  {
++    GFXTexCoord uv;
++    uv.st.s = Lerp(RT_atexViewmodel[a].st.s, RT_atexViewmodel[b].st.s, t);
++    uv.st.t = Lerp(RT_atexViewmodel[a].st.t, RT_atexViewmodel[b].st.t, t);
++    RT_atexViewmodel.push_back(uv);
++  }
++  return (INDEX)RT_avViewmodelPos.size() - 1;
++}
++
++// returns false if nothing of the part is left
++static bool RT_ApplyViewmodelProjection(SSRT::CModelGeometry &g)
++{
++  const RT_ViewmodelState &s = RT_Viewmodel;
++  const INDEX ctVtx = g.vertexCount;
++  const INDEX ctIdx = g.indexCount - g.indexCount % 3;
++  const bool hasUV = g.texCoordLayers[0] != nullptr;
++  const bool needNormals = !g.isRasterized;
++
++  RT_avViewmodelPos.resize(ctVtx);
++  RT_avViewmodelNor.resize(ctVtx);
++  RT_atexViewmodel.resize(hasUV ? ctVtx : 0);
++  RT_aiViewmodel.clear();
++
++  // model space -> camera space of the world camera (the weapon's own view space)
++  for (INDEX i = 0; i < ctVtx; i++)
++  {
++    const FLOAT3D p(g.vertices[i].x, g.vertices[i].y, g.vertices[i].z);
++    RT_avViewmodelPos[i] = RT_MulMtV(s.camRot, RT_MulMV(g.absRotation, p) + g.absPosition - s.camPos);
++    if (hasUV) { RT_atexViewmodel[i] = g.texCoordLayers[0][i]; }
++  }
++
++  // world-space normals of the unmodified weapon
++  if (needNormals)
++  {
++    if (g.normals != nullptr)
++    {
++      for (INDEX i = 0; i < ctVtx; i++)
++      {
++        const FLOAT3D n(g.normals[i].nx, g.normals[i].ny, g.normals[i].nz);
++        RT_avViewmodelNor[i] = RT_SafeNormalize(RT_MulMV(g.absRotation, n));
++      }
++    }
++    else
++    {
++      // same as RTGL1's GEOM_INST_FLAG_GENERATE_NORMALS: face normal from local
++      // positions, the last triangle that uses a vertex wins
++      const FLOAT fSign = g.invertedNormals ? -1.0f : 1.0f;
++      for (INDEX i = 0; i < ctVtx; i++) { RT_avViewmodelNor[i] = FLOAT3D(0, 0, 1); }
++      for (INDEX t = 0; t < ctIdx; t += 3)
++      {
++        const INDEX i0 = g.indices[t], i1 = g.indices[t + 1], i2 = g.indices[t + 2];
++        const FLOAT3D p0(g.vertices[i0].x, g.vertices[i0].y, g.vertices[i0].z);
++        const FLOAT3D p1(g.vertices[i1].x, g.vertices[i1].y, g.vertices[i1].z);
++        const FLOAT3D p2(g.vertices[i2].x, g.vertices[i2].y, g.vertices[i2].z);
++        const FLOAT3D n = RT_SafeNormalize(RT_MulMV(g.absRotation, ((p1 - p0) * (p2 - p0)) * fSign));
++        RT_avViewmodelNor[i0] = n; RT_avViewmodelNor[i1] = n; RT_avViewmodelNor[i2] = n;
++      }
++    }
++  }
++
++  // front clip of the weapon projection (camera looks along -z)
++  const FLOAT fClip = s.nearClip;
++  for (INDEX t = 0; t < ctIdx; t += 3)
++  {
++    const INDEX tri[3] = { g.indices[t], g.indices[t + 1], g.indices[t + 2] };
++    if (fClip <= 0.0f)
++    {
++      RT_aiViewmodel.push_back(tri[0]); RT_aiViewmodel.push_back(tri[1]); RT_aiViewmodel.push_back(tri[2]);
++      continue;
++    }
++    bool in[3];
++    INDEX ctIn = 0;
++    for (INDEX k = 0; k < 3; k++)
++    {
++      in[k] = -RT_avViewmodelPos[tri[k]](3) >= fClip;
++      ctIn += in[k] ? 1 : 0;
++    }
++    if (ctIn == 3)
++    {
++      RT_aiViewmodel.push_back(tri[0]); RT_aiViewmodel.push_back(tri[1]); RT_aiViewmodel.push_back(tri[2]);
++      continue;
++    }
++    if (ctIn == 0)
++    {
++      continue;
++    }
++    // Sutherland-Hodgman against one plane: 3 or 4 vertices, winding kept
++    INDEX poly[4];
++    INDEX ctPoly = 0;
++    for (INDEX k = 0; k < 3; k++)
++    {
++      const INDEX k1 = (k + 1) % 3;
++      if (in[k]) { poly[ctPoly++] = tri[k]; }
++      if (in[k] != in[k1]) { poly[ctPoly++] = RT_ViewmodelEdgeVertex(tri[k], tri[k1], fClip, hasUV); }
++    }
++    for (INDEX k = 1; k + 1 < ctPoly; k++)
++    {
++      RT_aiViewmodel.push_back(poly[0]); RT_aiViewmodel.push_back(poly[k]); RT_aiViewmodel.push_back(poly[k + 1]);
++    }
++  }
++
++  if (RT_aiViewmodel.empty())
++  {
++    return false;
++  }
++
++  // camera space -> world space relative to the camera, with the projection mapping
++  const INDEX ctOut = (INDEX)RT_avViewmodelPos.size();
++  RT_avtxViewmodel.resize(ctOut);
++  RT_anorViewmodel.resize(needNormals ? ctOut : 0);
++  for (INDEX i = 0; i < ctOut; i++)
++  {
++    const FLOAT3D &pc = RT_avViewmodelPos[i];
++    const FLOAT3D q(pc(1) * s.lateralScale, pc(2) * s.lateralScale, pc(3) * s.depthScale);
++    const FLOAT3D w = RT_MulMV(s.camRot, q);
++    GFXVertex &v = RT_avtxViewmodel[i];
++    memset(&v, 0, sizeof(v));
++    v.x = w(1); v.y = w(2); v.z = w(3);
++    if (needNormals)
++    {
++      GFXNormal &n = RT_anorViewmodel[i];
++      memset(&n, 0, sizeof(n));
++      n.nx = RT_avViewmodelNor[i](1); n.ny = RT_avViewmodelNor[i](2); n.nz = RT_avViewmodelNor[i](3);
++    }
++  }
++
++  g.absPosition = s.camPos;
++  g.absRotation = FLOATmatrix3D(0.0f);
++  g.absRotation(1, 1) = 1.0f; g.absRotation(2, 2) = 1.0f; g.absRotation(3, 3) = 1.0f;
++  g.vertexCount = ctOut;
++  g.vertices = RT_avtxViewmodel.data();
++  g.normals = needNormals ? RT_anorViewmodel.data() : nullptr;
++  // the sign is already applied to the generated normals; RTGL1 uses the flag only for generation
++  g.invertedNormals = false;
++  g.texCoordLayers[0] = hasUV ? RT_atexViewmodel.data() : nullptr;
++  g.indexCount = (INDEX)RT_aiViewmodel.size();
++  g.indices = RT_aiViewmodel.data();
++  return true;
++}
++
++
+ static void FlushModelInfo(ULONG entityID,
+                            CRenderModel &rm,
+                            CModelObject &mo,
+@@ -364,6 +565,13 @@ static void FlushModelInfo(ULONG entityID,
+   // ignore rasterized parts of first person viewer
+   bool isRasterizedFirstPerson = modelInfo.visibilityType == RG_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON_VIEWER && modelInfo.isRasterized;
+ 
++  // SSTRE: emulate the weapon's own projection
++  if (isFirstPersonWeapon && RT_Viewmodel.active && !RT_ApplyViewmodelProjection(modelInfo))
++  {
++    RT_ModelPartIndex++;
++    return;
++  }
++
+   if (!isRasterizedFirstPerson)
+   {
+     pScene->AddModel(modelInfo);
+@@ -1144,8 +1352,23 @@ void RT_AddModelEntity(CEntity *penModel, SSRT::Scene *pScene)
+ }
+ 
+ 
+-void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId, SSRT::Scene *scene)
++void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId, FLOAT fovH, FLOAT nearClip, SSRT::Scene *scene)
+ {
++  // SSTRE: viewmodel projection, see RT_ApplyViewmodelProjection
++  RT_Viewmodel.active = false;
++  const FLOAT fWorldFOV = scene->GetCurrentFOV();
++  if (_srtGlobals.srt_bViewmodelProjection && fovH > 0.5f && fovH < 179.0f && fWorldFOV > 0.5f && fWorldFOV < 179.0f)
++  {
++    const FLOAT k = tanf(RadAngle(fWorldFOV * 0.5f)) / tanf(RadAngle(fovH * 0.5f));
++    const FLOAT u = Clamp(_srtGlobals.srt_fViewmodelDepthScale, 0.05f, 1.0f);
++    RT_Viewmodel.lateralScale = u;
++    RT_Viewmodel.depthScale = u / k;
++    RT_Viewmodel.nearClip = _srtGlobals.srt_bViewmodelNearClip ? Max(nearClip, 0.0f) : 0.0f;
++    RT_Viewmodel.camPos = scene->GetCameraPosition();
++    RT_Viewmodel.camRot = scene->GetCameraRotation();
++    RT_Viewmodel.active = true;
++  }
++
+   RT_ModelPartIndex = 0;
+   RT_IsInvisibleEnemy = false;
+ 
+@@ -1205,6 +1428,8 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+   // RT: process a model with all its attachmnets
+   RT_RenderModel(entityId, *mo, *rm, false, attchPath, 0, scene);
+ 
++  RT_Viewmodel.active = false;
++
+   extern CStaticStackArray<CRenderModel> _armRenderModels;
+   _armRenderModels.PopAll();
+ }
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTProcessing.h b/SamTSE/Sources/Engine/Raytracing/RTProcessing.h
+index f5ae981309eaa97872c5bd847f002820d9b2ff33..0b5a9e78adea9d4dbcadecbd046be272c104a8a7 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTProcessing.h
++++ b/SamTSE/Sources/Engine/Raytracing/RTProcessing.h
+@@ -35,7 +35,7 @@ void RT_BrushProcessingClear();
+ void RT_PrintBrushPolygonInfo(SSRT::Scene *pScene);
+ 
+ void RT_AddModelEntity(CEntity *penModel, SSRT::Scene *pScene);
+-void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId, SSRT::Scene *pScene);
++void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId, FLOAT fovH, FLOAT nearClip, SSRT::Scene *pScene);
+ void RT_AddModelEntitiesAroundViewer(SSRT::Scene *pScene);
+ 
+ void RT_ProcessModelLights(CEntity *penModel, SSRT::Scene *pScene);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index f99ad48a09f27961904c608ea936d270e6d0ee51..f77052b4745eb1afe93a854edebb23d20c774315 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -88,6 +88,9 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIndirRoughnessSqrt;", &_srtGlobals.srt_bIndirRoughnessSqrt);
+ 
+   _pShell->DeclareSymbol("persistent user INDEX srt_bEnableViewerShadows;", &_srtGlobals.srt_bEnableViewerShadows);
++  _pShell->DeclareSymbol("persistent user INDEX srt_bViewmodelProjection;", &_srtGlobals.srt_bViewmodelProjection);
++  _pShell->DeclareSymbol("persistent user INDEX srt_bViewmodelNearClip;", &_srtGlobals.srt_bViewmodelNearClip);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fViewmodelDepthScale;", &_srtGlobals.srt_fViewmodelDepthScale);
+ 
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fSunIntensity;", &_srtGlobals.srt_fSunIntensity);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fSunSaturation;", &_srtGlobals.srt_fSunSaturation);
+@@ -211,6 +214,9 @@ void SSRT::SSRTMain::NormalizeShellVariables()
+   _srtGlobals.srt_fModelReflectiveRoughnessDefault = Clamp(_srtGlobals.srt_fModelReflectiveRoughnessDefault, 0.0f, 1.0f);
+ 
+   _srtGlobals.srt_bEnableViewerShadows = !!_srtGlobals.srt_bEnableViewerShadows;
++  _srtGlobals.srt_bViewmodelProjection = !!_srtGlobals.srt_bViewmodelProjection;
++  _srtGlobals.srt_bViewmodelNearClip = !!_srtGlobals.srt_bViewmodelNearClip;
++  _srtGlobals.srt_fViewmodelDepthScale = Clamp(_srtGlobals.srt_fViewmodelDepthScale, 0.05f, 1.0f);
+ 
+   _srtGlobals.srt_fSunIntensity = Max(_srtGlobals.srt_fSunIntensity, 0.0f);
+   _srtGlobals.srt_fSunSaturation = Max(_srtGlobals.srt_fSunSaturation, 0.0f);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 7e220b1e5c22d018752681304c94c4f04d9a7c66..ed973a0fcad3bc69b56f21ad7fdad01c147ea898 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -37,6 +37,10 @@ struct SSRTGlobals
+   INDEX srt_bPrintBrushPolygonInfo = 0;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
++  // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)
++  INDEX srt_bViewmodelProjection = 1;
++  INDEX srt_bViewmodelNearClip = 1;
++  FLOAT srt_fViewmodelDepthScale = 1.0f;
+   INDEX srt_bShowGradients = 0;
+   INDEX srt_bShowMotionVectors = 0;
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h b/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
+index 9980b20ffaaa385af426061cdf27c64f2e3a900c..8b1834c1ed54a93387a949efd9d0f1c23cc9821c 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
+@@ -218,8 +218,10 @@ struct CFirstPersonModelInfo
+ {
+   CModelObject    *modelObject;
+   CRenderModel    *renderModel;
+-  // overriden FOV for first person model
++  // horizontal FOV (degrees) of the weapon's own projection, <= 0 if unknown
+   float           fovH;
++  // front clip distance of the weapon's own projection
++  float           nearClip;
+ };
+ 
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.cpp b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+index d90a20b267d57b4959baf0a963f7b8e33fab1682..50c71a5843a509da1811d15e5224073569daa0b5 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+@@ -484,7 +484,7 @@ void SSRT::Scene::SetCameraIsInHaze()
+ 
+ void SSRT::Scene::ProcessFirstPersonModel(const CFirstPersonModelInfo &info, ULONG entityId)
+ {
+-  RT_AddFirstPersonModel(info.modelObject, info.renderModel, entityId, this);
++  RT_AddFirstPersonModel(info.modelObject, info.renderModel, entityId, info.fovH, info.nearClip, this);
+ }
+ 
+ void SSRT::Scene::ProcessBrushes()
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.h b/SamTSE/Sources/Engine/Raytracing/Scene.h
+index 0e66a8c6a95911ef821417d2bcd1aca439afb42d..7968fed26cf707bc12f6212b6f7a5d507e5bef28 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.h
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.h
+@@ -55,6 +55,8 @@ public:
+   // number of spherical lights uploaded this frame
+   size_t GetSphereLightCount() const { return sphLights.size(); }
+   const FLOATmatrix3D &GetCameraRotation() const;
++  // horizontal FOV (degrees) of the world camera
++  float GetCurrentFOV() const { return currentFOV; }
+ 
+   void ProcessFirstPersonModel(const CFirstPersonModelInfo &info, ULONG entityId);
+   void Update(const CWorldRenderingInfo &info);

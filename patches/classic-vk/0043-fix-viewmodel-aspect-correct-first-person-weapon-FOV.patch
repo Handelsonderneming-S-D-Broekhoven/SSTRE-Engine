@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 19:46:00 +0100
+Subject: [PATCH] fix(viewmodel): aspect-correct first-person weapon FOV
+ (tfe,tse)
+
+The weapon projection used wpn_fFOV * _fWeaponFOVAdjuster. SetAdjusters()
+sets the adjuster only inside five exact aspect windows; any other aspect
+(3440x1440 = 2.389, 2560x1080 = 2.370, ...) keeps the default or the value
+of the previous resolution, so the weapon framing is wrong there.
+
+New GetViewmodelFOV() in the engine, selected by gfx_iViewmodelFOVMode:
+0 = Classic-VK table only, 1 = analytic Hor+ (keeps the vertical extent of
+the 4:3 framing the wpn_fFOV values are authored for), 2 = table inside its
+windows, analytic outside them (default; unchanged at listed aspects).
+Used by all renderers; the depth range and front clip are unchanged.
+
+(from m01/wpn fb87d08f)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Engine.cpp           | 27 ++++++++++++++++++++++
+ SamTFE/Sources/Engine/Engine.h             |  3 +++
+ SamTFE/Sources/Entities/PlayerWeapons.es   |  6 +++--
+ SamTSE/Sources/Engine/Engine.cpp           | 27 ++++++++++++++++++++++
+ SamTSE/Sources/Engine/Engine.h             |  3 +++
+ SamTSE/Sources/EntitiesMP/PlayerWeapons.es |  6 +++--
+ 6 files changed, 68 insertions(+), 4 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Engine.cpp b/SamTFE/Sources/Engine/Engine.cpp
+index e6f7c4fb909b2b975b5701c67f2adb81e384736c..62221aac4a5609fcef468ab1db4d44db0f5914e0 100644
+--- a/SamTFE/Sources/Engine/Engine.cpp
++++ b/SamTFE/Sources/Engine/Engine.cpp
+@@ -122,6 +122,32 @@ ENGINE_API FLOAT _fWeaponFOVAdjuster = 1.0f;
+ ENGINE_API FLOAT _fArmorHeightAdjuster = 1.5f;
+ ENGINE_API FLOAT _fFragScorerHeightAdjuster = 1.5f;
+ 
++// SSTRE: horizontal FOV of the first-person weapon (viewmodel) projection for the
++// current aspect ratio. wpn_fFOV[] values are authored for 4:3.
++//  0 = Classic-VK only: wpn_fFOV * _fWeaponFOVAdjuster (table set by SetAdjusters())
++//  1 = analytic Hor+: keep the vertical extent of the 4:3 framing at every aspect
++//  2 = table if the aspect is one of the table buckets, analytic otherwise (default;
++//      the table keeps stale values for aspects it does not list, e.g. 3440x1440)
++ENGINE_API INDEX gfx_iViewmodelFOVMode = 2;
++
++// the aspect buckets in which SetAdjusters() sets _fWeaponFOVAdjuster
++static BOOL IsWeaponFOVAdjusterAspect(FLOAT fAspect)
++{
++  return (fAspect>=1.32f && fAspect<=1.34f) || (fAspect>=1.20f && fAspect<=1.26f)
++      || (fAspect>=1.76f && fAspect<=1.78f) || (fAspect>=1.50f && fAspect<=1.70f)
++      || (fAspect>=2.32f && fAspect<=2.34f);
++}
++
++ENGINE_API FLOAT GetViewmodelFOV(FLOAT fFOV4x3, FLOAT fAspect)
++{
++  const INDEX iMode = Clamp(gfx_iViewmodelFOVMode, (INDEX)0, (INDEX)2);
++  if (iMode==0 || fAspect<=0.0f || (iMode==2 && IsWeaponFOVAdjusterAspect(fAspect))) {
++    return fFOV4x3 * _fWeaponFOVAdjuster;
++  }
++  const FLOAT fHalf = RadAngle(Clamp(fFOV4x3, 1.0f, 170.0f) * 0.5f);
++  return AngleRad(2.0f * atanf(tanf(fHalf) * fAspect * 0.75f));
++}
++
+ //
+ char _path[2048];
+ static int _testfiledone;
+@@ -951,6 +977,7 @@ ENGINE_API void SE_InitEngine(CTString strGameID)
+   // Path vars
+   _pShell->DeclareSymbol("user const INDEX sys_iGameBits    ;", (void *) &sys_iGameBits);
+   _pShell->DeclareSymbol("user const INDEX sys_iSysPath    ;", (void *) &sys_iSysPath);
++  _pShell->DeclareSymbol("persistent user INDEX gfx_iViewmodelFOVMode;", (void *) &gfx_iViewmodelFOVMode);
+ #ifdef PLATFORM_WIN32
+   _pShell->DeclareSymbol("user const FLOAT _fPlayerFOVAdjuster    ;", (void *) &_fPlayerFOVAdjuster);
+   _pShell->DeclareSymbol("user const FLOAT _fWeaponFOVAdjuster    ;", (void *) &_fWeaponFOVAdjuster);
+diff --git a/SamTFE/Sources/Engine/Engine.h b/SamTFE/Sources/Engine/Engine.h
+index 8307f7031efcf1aba02936ca8c07aad57913cf15..4dcc16267f23b982102ba216cd0e93003caaa528 100644
+--- a/SamTFE/Sources/Engine/Engine.h
++++ b/SamTFE/Sources/Engine/Engine.h
+@@ -211,6 +211,9 @@ extern ENGINE_API INDEX sys_iSysPath;
+ //
+ extern ENGINE_API FLOAT _fPlayerFOVAdjuster;
+ extern ENGINE_API FLOAT _fWeaponFOVAdjuster;
++// SSTRE: viewmodel horizontal FOV for an aspect ratio (see gfx_iViewmodelFOVMode)
++extern ENGINE_API INDEX gfx_iViewmodelFOVMode;
++ENGINE_API FLOAT GetViewmodelFOV(FLOAT fFOV4x3, FLOAT fAspect);
+ extern ENGINE_API FLOAT _fArmorHeightAdjuster;
+ extern ENGINE_API FLOAT _fFragScorerHeightAdjuster;
+ #endif
+diff --git a/SamTFE/Sources/Entities/PlayerWeapons.es b/SamTFE/Sources/Entities/PlayerWeapons.es
+index 781d43fa254a240c663952e2a97b22b1f3b81795..85e9212bca07fcccb3dc10288615927ce18db191 100644
+--- a/SamTFE/Sources/Entities/PlayerWeapons.es
++++ b/SamTFE/Sources/Entities/PlayerWeapons.es
+@@ -858,3 +858,4 @@ functions:
+       //((CPerspectiveProjection3D &)prMirror).FOVL() = AngleDeg(wpn_fFOV[iWeaponData]);
+-      ((CPerspectiveProjection3D &)prMirror).FOVL() = AngleDeg(wpn_fFOV[iWeaponData]) * _fWeaponFOVAdjuster;
++      ((CPerspectiveProjection3D &)prMirror).FOVL() = GetViewmodelFOV(AngleDeg(wpn_fFOV[iWeaponData]),
++      (FLOAT)pdp->GetWidth() / (FLOAT)Max(pdp->GetHeight(), (PIX)1));
+       CAnyProjection3D apr;
+@@ -890,3 +891,4 @@ functions:
+     //((CPerspectiveProjection3D &)prProjection).FOVL() = AngleDeg(wpn_fFOV[iWeaponData]);
+-    ((CPerspectiveProjection3D &)prProjection).FOVL() = AngleDeg(wpn_fFOV[iWeaponData]) * _fWeaponFOVAdjuster;
++    ((CPerspectiveProjection3D &)prProjection).FOVL() = GetViewmodelFOV(AngleDeg(wpn_fFOV[iWeaponData]),
++      (FLOAT)pdp->GetWidth() / (FLOAT)Max(pdp->GetHeight(), (PIX)1));
+ 
+diff --git a/SamTSE/Sources/Engine/Engine.cpp b/SamTSE/Sources/Engine/Engine.cpp
+index e6f7c4fb909b2b975b5701c67f2adb81e384736c..62221aac4a5609fcef468ab1db4d44db0f5914e0 100644
+--- a/SamTSE/Sources/Engine/Engine.cpp
++++ b/SamTSE/Sources/Engine/Engine.cpp
+@@ -122,6 +122,32 @@ ENGINE_API FLOAT _fWeaponFOVAdjuster = 1.0f;
+ ENGINE_API FLOAT _fArmorHeightAdjuster = 1.5f;
+ ENGINE_API FLOAT _fFragScorerHeightAdjuster = 1.5f;
+ 
++// SSTRE: horizontal FOV of the first-person weapon (viewmodel) projection for the
++// current aspect ratio. wpn_fFOV[] values are authored for 4:3.
++//  0 = Classic-VK only: wpn_fFOV * _fWeaponFOVAdjuster (table set by SetAdjusters())
++//  1 = analytic Hor+: keep the vertical extent of the 4:3 framing at every aspect
++//  2 = table if the aspect is one of the table buckets, analytic otherwise (default;
++//      the table keeps stale values for aspects it does not list, e.g. 3440x1440)
++ENGINE_API INDEX gfx_iViewmodelFOVMode = 2;
++
++// the aspect buckets in which SetAdjusters() sets _fWeaponFOVAdjuster
++static BOOL IsWeaponFOVAdjusterAspect(FLOAT fAspect)
++{
++  return (fAspect>=1.32f && fAspect<=1.34f) || (fAspect>=1.20f && fAspect<=1.26f)
++      || (fAspect>=1.76f && fAspect<=1.78f) || (fAspect>=1.50f && fAspect<=1.70f)
++      || (fAspect>=2.32f && fAspect<=2.34f);
++}
++
++ENGINE_API FLOAT GetViewmodelFOV(FLOAT fFOV4x3, FLOAT fAspect)
++{
++  const INDEX iMode = Clamp(gfx_iViewmodelFOVMode, (INDEX)0, (INDEX)2);
++  if (iMode==0 || fAspect<=0.0f || (iMode==2 && IsWeaponFOVAdjusterAspect(fAspect))) {
++    return fFOV4x3 * _fWeaponFOVAdjuster;
++  }
++  const FLOAT fHalf = RadAngle(Clamp(fFOV4x3, 1.0f, 170.0f) * 0.5f);
++  return AngleRad(2.0f * atanf(tanf(fHalf) * fAspect * 0.75f));
++}
++
+ //
+ char _path[2048];
+ static int _testfiledone;
+@@ -951,6 +977,7 @@ ENGINE_API void SE_InitEngine(CTString strGameID)
+   // Path vars
+   _pShell->DeclareSymbol("user const INDEX sys_iGameBits    ;", (void *) &sys_iGameBits);
+   _pShell->DeclareSymbol("user const INDEX sys_iSysPath    ;", (void *) &sys_iSysPath);
++  _pShell->DeclareSymbol("persistent user INDEX gfx_iViewmodelFOVMode;", (void *) &gfx_iViewmodelFOVMode);
+ #ifdef PLATFORM_WIN32
+   _pShell->DeclareSymbol("user const FLOAT _fPlayerFOVAdjuster    ;", (void *) &_fPlayerFOVAdjuster);
+   _pShell->DeclareSymbol("user const FLOAT _fWeaponFOVAdjuster    ;", (void *) &_fWeaponFOVAdjuster);
+diff --git a/SamTSE/Sources/Engine/Engine.h b/SamTSE/Sources/Engine/Engine.h
+index 8307f7031efcf1aba02936ca8c07aad57913cf15..4dcc16267f23b982102ba216cd0e93003caaa528 100644
+--- a/SamTSE/Sources/Engine/Engine.h
++++ b/SamTSE/Sources/Engine/Engine.h
+@@ -211,6 +211,9 @@ extern ENGINE_API INDEX sys_iSysPath;
+ //
+ extern ENGINE_API FLOAT _fPlayerFOVAdjuster;
+ extern ENGINE_API FLOAT _fWeaponFOVAdjuster;
++// SSTRE: viewmodel horizontal FOV for an aspect ratio (see gfx_iViewmodelFOVMode)
++extern ENGINE_API INDEX gfx_iViewmodelFOVMode;
++ENGINE_API FLOAT GetViewmodelFOV(FLOAT fFOV4x3, FLOAT fAspect);
+ extern ENGINE_API FLOAT _fArmorHeightAdjuster;
+ extern ENGINE_API FLOAT _fFragScorerHeightAdjuster;
+ #endif
+diff --git a/SamTSE/Sources/EntitiesMP/PlayerWeapons.es b/SamTSE/Sources/EntitiesMP/PlayerWeapons.es
+index 9ed08248e3e33de94293010dcfc111d7ffacb61b..5b6a98983f75d0cbc7a70bf1aa13c240f0173621 100644
+--- a/SamTSE/Sources/EntitiesMP/PlayerWeapons.es
++++ b/SamTSE/Sources/EntitiesMP/PlayerWeapons.es
+@@ -1009,7 +1009,8 @@ functions:
+         plWeaponMirror.pl_OrientationAngle(3) = -plWeaponMirror.pl_OrientationAngle(3);
+       }
+       //((CPerspectiveProjection3D &)prMirror).FOVL() = AngleDeg(wpn_fFOV[iWeaponData]);
+-      ((CPerspectiveProjection3D &)prMirror).FOVL() = AngleDeg(wpn_fFOV[iWeaponData]) * _fWeaponFOVAdjuster;
++      ((CPerspectiveProjection3D &)prMirror).FOVL() = GetViewmodelFOV(AngleDeg(wpn_fFOV[iWeaponData]),
++      (FLOAT)pdp->GetWidth() / (FLOAT)Max(pdp->GetHeight(), (PIX)1));
+       CAnyProjection3D apr;
+       apr = prMirror;
+       Stereo_AdjustProjection(*apr, iEye, 0.1f);
+@@ -1045,7 +1046,8 @@ functions:
+     prProjection.DepthBufferNearL() = 0.0f;
+     prProjection.DepthBufferFarL() = 0.1f;
+     //((CPerspectiveProjection3D &)prProjection).FOVL() = AngleDeg(wpn_fFOV[iWeaponData]);
+-    ((CPerspectiveProjection3D &)prProjection).FOVL() = AngleDeg(wpn_fFOV[iWeaponData]) * _fWeaponFOVAdjuster;
++    ((CPerspectiveProjection3D &)prProjection).FOVL() = GetViewmodelFOV(AngleDeg(wpn_fFOV[iWeaponData]),
++      (FLOAT)pdp->GetWidth() / (FLOAT)Max(pdp->GetHeight(), (PIX)1));
+ 
+     CAnyProjection3D apr;
+     apr = prProjection;

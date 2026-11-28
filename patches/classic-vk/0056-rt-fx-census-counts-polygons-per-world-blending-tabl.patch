@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 20:17:17 +0100
+Subject: [PATCH] rt(fx): census counts polygons per world blending table index
+ (srt_iEffectCensus)
+
+(from m01/fxt 50a84b4e)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../Sources/Engine/Raytracing/RTBrushes.cpp   | 19 +++++++++++++++++++
+ .../Sources/Engine/Raytracing/RTBrushes.cpp   | 19 +++++++++++++++++++
+ 2 files changed, 38 insertions(+)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp b/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp
+index 3522c46b336010c39bbdad23042bd3b8951682b3..991be0196759e89daf18f1c524aba5f9257ccf12 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp
+@@ -92,10 +92,12 @@ struct RT_CensusValue
+ };
+ static std::map<std::string, RT_CensusValue> RT_BrushCensus;
+ static bool RT_bBrushCensusActive = false;
++static std::map<std::string, uint32_t> RT_BlendIndexCensus; // FXT: polygons per (layer, world blending table index)
+ 
+ void RT_BrushCensusBegin()
+ {
+   RT_BrushCensus.clear();
++  RT_BlendIndexCensus.clear();
+   RT_bBrushCensusActive = _srtGlobals.srt_iEffectCensus > 0;
+ }
+ 
+@@ -198,6 +200,11 @@ void RT_BrushCensusPrint()
+     }
+   }
+   RT_BrushCensus.clear();
++  for (const auto &kv : RT_BlendIndexCensus)
++  {
++    CPrintF("FXT-CENSUS-TB polys=%u %s\n", kv.second, kv.first.c_str());
++  }
++  RT_BlendIndexCensus.clear();
+ }
+ 
+ 
+@@ -953,6 +960,18 @@ static void RT_CollectSectorPolygons(CBrushSector &bscSector, CEntity *penBrush,
+ 
+ 
+     RT_CensusRecordPolygon(polygon, curBlending, polygonFlags, brush->br_penEntity->GetOpacity());
++    if (RT_bBrushCensusActive)
++    {
++      for (INDEX i = 0; i < MAX_BRUSH_TEXTURE_COUNT; i++)
++      {
++        if (polygon.bpo_abptTextures[i].bpt_toTexture.GetData() != nullptr && polygon.bpo_abptTextures[i].s.bpt_ubBlend != 0)
++        {
++          char k[64];
++          _snprintf(k, sizeof(k), "L%d tb[%d] %s", (int)i, (int)polygon.bpo_abptTextures[i].s.bpt_ubBlend, RT_CensusBlendName(curBlending.layerBlendingType[i]));
++          RT_BlendIndexCensus[k]++;
++        }
++      }
++    }
+ 
+     RT_PolygonBatchEntry e = {};
+     e.polygon = &polygon;
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp b/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp
+index 3522c46b336010c39bbdad23042bd3b8951682b3..991be0196759e89daf18f1c524aba5f9257ccf12 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp
+@@ -92,10 +92,12 @@ struct RT_CensusValue
+ };
+ static std::map<std::string, RT_CensusValue> RT_BrushCensus;
+ static bool RT_bBrushCensusActive = false;
++static std::map<std::string, uint32_t> RT_BlendIndexCensus; // FXT: polygons per (layer, world blending table index)
+ 
+ void RT_BrushCensusBegin()
+ {
+   RT_BrushCensus.clear();
++  RT_BlendIndexCensus.clear();
+   RT_bBrushCensusActive = _srtGlobals.srt_iEffectCensus > 0;
+ }
+ 
+@@ -198,6 +200,11 @@ void RT_BrushCensusPrint()
+     }
+   }
+   RT_BrushCensus.clear();
++  for (const auto &kv : RT_BlendIndexCensus)
++  {
++    CPrintF("FXT-CENSUS-TB polys=%u %s\n", kv.second, kv.first.c_str());
++  }
++  RT_BlendIndexCensus.clear();
+ }
+ 
+ 
+@@ -953,6 +960,18 @@ static void RT_CollectSectorPolygons(CBrushSector &bscSector, CEntity *penBrush,
+ 
+ 
+     RT_CensusRecordPolygon(polygon, curBlending, polygonFlags, brush->br_penEntity->GetOpacity());
++    if (RT_bBrushCensusActive)
++    {
++      for (INDEX i = 0; i < MAX_BRUSH_TEXTURE_COUNT; i++)
++      {
++        if (polygon.bpo_abptTextures[i].bpt_toTexture.GetData() != nullptr && polygon.bpo_abptTextures[i].s.bpt_ubBlend != 0)
++        {
++          char k[64];
++          _snprintf(k, sizeof(k), "L%d tb[%d] %s", (int)i, (int)polygon.bpo_abptTextures[i].s.bpt_ubBlend, RT_CensusBlendName(curBlending.layerBlendingType[i]));
++          RT_BlendIndexCensus[k]++;
++        }
++      }
++    }
+ 
+     RT_PolygonBatchEntry e = {};
+     e.polygon = &polygon;

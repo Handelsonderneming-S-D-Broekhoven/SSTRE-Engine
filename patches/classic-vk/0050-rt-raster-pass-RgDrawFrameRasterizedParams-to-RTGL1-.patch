@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 20:00:45 +0100
+Subject: [PATCH] rt(raster): pass RgDrawFrameRasterizedParams to RTGL1
+ (TFE+TSE)
+
+srt_bRasterGammaBlend: rasterized geometry drawn into the final image
+(particles, rasterized translucent geometry) is blended in gamma space,
+as in the SE1 raster renderers. srt_bRasterDepthBehindRefraction: it is
+depth-tested against the surface seen through water/glass instead of
+the refractive surface. Both need the RTGL1 change on m01/fxp-rtgl1;
+0 restores the previous behaviour.
+
+(from m01/fxp c0580ab6)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp | 14 ++++++++++++++
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp | 14 ++++++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index 673ccf30f7d6d6dc757b9a58c62b2e2e26cc2002..4df0c1164e515ea506b6bd6c3ff3fcc89fecc4e2 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -35,6 +35,13 @@ extern SSRT::SSRTGlobals _srtGlobals = SSRT::SSRTGlobals();
+ 
+ void RT_Particle_DeclareShellSymbols(); // RTParticles.cpp (SSTRE, POC-84)
+ 
++// SSTRE (POC-84): RTGL1 RgDrawFrameRasterizedParams for rasterized geometry drawn into the final image
++// (particles, rasterized translucent geometry). 0 = Serious-Engine-RT / preview2 behaviour.
++// blend in gamma space, as the SE1 raster renderers do
++static INDEX srt_bRasterGammaBlend = 1;
++// depth test against the surface seen through refractive geometry (water, glass)
++static INDEX srt_bRasterDepthBehindRefraction = 1;
++
+ 
+ void SSRT::SSRTMain::InitShellVariables()
+ {
+@@ -173,6 +180,8 @@ void SSRT::SSRTMain::InitShellVariables()
+ 
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fParticlesAlphaMultiplier;", &_srtGlobals.srt_fParticlesAlphaMultiplier);
+   RT_Particle_DeclareShellSymbols(); // SSTRE (POC-84)
++  _pShell->DeclareSymbol("user INDEX srt_bRasterGammaBlend;", &srt_bRasterGammaBlend);
++  _pShell->DeclareSymbol("user INDEX srt_bRasterDepthBehindRefraction;", &srt_bRasterDepthBehindRefraction);
+ 
+   _pShell->DeclareSymbol("           user FLOAT srt_vAnimatedSunTargetEuler[3];", &_srtGlobals.srt_vAnimatedSunTargetEuler);
+   _pShell->DeclareSymbol("           user INDEX srt_bAnimatedSunRestart;", &_srtGlobals.srt_bAnimatedSunRestart);
+@@ -721,6 +730,11 @@ void SSRT::SSRTMain::EndFrame()
+   frameInfo.pTexturesParams = &tdParams;
+   frameInfo.pLensFlareParams = &lfParams;
+   frameInfo.pDebugParams = &dbgParams;
++
++  RgDrawFrameRasterizedParams rasterParams = {};
++  rasterParams.blendInGammaSpace = !!srt_bRasterGammaBlend;
++  rasterParams.depthBehindRefraction = !!srt_bRasterDepthBehindRefraction;
++  frameInfo.pRasterizedParams = &rasterParams;
+   frameInfo.postEffectParams.pCRT = &crtParams;
+   
+   memcpy(frameInfo.view,        worldRenderInfo.viewMatrix,       16 * sizeof(float));
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index 673ccf30f7d6d6dc757b9a58c62b2e2e26cc2002..4df0c1164e515ea506b6bd6c3ff3fcc89fecc4e2 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -35,6 +35,13 @@ extern SSRT::SSRTGlobals _srtGlobals = SSRT::SSRTGlobals();
+ 
+ void RT_Particle_DeclareShellSymbols(); // RTParticles.cpp (SSTRE, POC-84)
+ 
++// SSTRE (POC-84): RTGL1 RgDrawFrameRasterizedParams for rasterized geometry drawn into the final image
++// (particles, rasterized translucent geometry). 0 = Serious-Engine-RT / preview2 behaviour.
++// blend in gamma space, as the SE1 raster renderers do
++static INDEX srt_bRasterGammaBlend = 1;
++// depth test against the surface seen through refractive geometry (water, glass)
++static INDEX srt_bRasterDepthBehindRefraction = 1;
++
+ 
+ void SSRT::SSRTMain::InitShellVariables()
+ {
+@@ -173,6 +180,8 @@ void SSRT::SSRTMain::InitShellVariables()
+ 
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fParticlesAlphaMultiplier;", &_srtGlobals.srt_fParticlesAlphaMultiplier);
+   RT_Particle_DeclareShellSymbols(); // SSTRE (POC-84)
++  _pShell->DeclareSymbol("user INDEX srt_bRasterGammaBlend;", &srt_bRasterGammaBlend);
++  _pShell->DeclareSymbol("user INDEX srt_bRasterDepthBehindRefraction;", &srt_bRasterDepthBehindRefraction);
+ 
+   _pShell->DeclareSymbol("           user FLOAT srt_vAnimatedSunTargetEuler[3];", &_srtGlobals.srt_vAnimatedSunTargetEuler);
+   _pShell->DeclareSymbol("           user INDEX srt_bAnimatedSunRestart;", &_srtGlobals.srt_bAnimatedSunRestart);
+@@ -721,6 +730,11 @@ void SSRT::SSRTMain::EndFrame()
+   frameInfo.pTexturesParams = &tdParams;
+   frameInfo.pLensFlareParams = &lfParams;
+   frameInfo.pDebugParams = &dbgParams;
++
++  RgDrawFrameRasterizedParams rasterParams = {};
++  rasterParams.blendInGammaSpace = !!srt_bRasterGammaBlend;
++  rasterParams.depthBehindRefraction = !!srt_bRasterDepthBehindRefraction;
++  frameInfo.pRasterizedParams = &rasterParams;
+   frameInfo.postEffectParams.pCRT = &crtParams;
+   
+   memcpy(frameInfo.view,        worldRenderInfo.viewMatrix,       16 * sizeof(float));

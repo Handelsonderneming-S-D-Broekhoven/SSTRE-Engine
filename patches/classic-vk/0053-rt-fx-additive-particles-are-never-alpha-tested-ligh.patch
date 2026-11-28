@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 17:58:55 +0100
+Subject: [PATCH] rt(fx): additive particles are never alpha-tested (lightning)
+
+Particles_Lightning draws PBT_ADDALPHA lines with an RGB-only texture.
+The per-texture alpha_test_particles tuning list turned these flushes
+into ray-traced ALPHA_TESTED geometry: texels have alpha 1, so the
+black background passes the test, the quad is lit and casts shadows,
+all lines of a flush share the first vertex colour, and the time fade
+becomes an on/off switch.
+
+With srt_iAdditiveEffectMode > 0 (default 1; 0 = previous behaviour)
+PBT_ADD and PBT_ADDALPHA flushes keep the rasterized blend path with
+their SE blend function. Also adds the particle part of the
+srt_iEffectCensus diagnostic.
+
+Shared with the particle track (FXP): change kept to this file.
+
+(from m01/fxt ea90c65c)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Sources/Engine/Raytracing/RTParticles.cpp | 49 ++++++++++++++++++-
+ .../Sources/Engine/Raytracing/RTParticles.cpp | 49 ++++++++++++++++++-
+ 2 files changed, 94 insertions(+), 4 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTParticles.cpp b/SamTFE/Sources/Engine/Raytracing/RTParticles.cpp
+index a14465d39a8502008f7bf9cc0cfc7570adfea2da..5c144780d1853375be5695aec1c28e71490a9bbd 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTParticles.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTParticles.cpp
+@@ -56,6 +56,43 @@ static bool           RT_bAlphaTest;
+ static bool           RT_bBlendEnable;
+ static RgBlendFactor  RT_eBlendSrc;
+ static RgBlendFactor  RT_eBlendDst;
++static INDEX          RT_iBlendType = -1;
++
++// FXT (M0.1, POC-82): diagnostic census of particle flushes in RT (srt_iEffectCensus).
++// Each distinct key is printed once; = 2 also prints a local line with a texture file name.
++#include <set>
++#include <string>
++static std::set<std::string> RT_ParticleCensusSeen;
++
++static void RT_ParticleCensusRecord(bool isRasterized, bool isSky)
++{
++  if (_srtGlobals.srt_iEffectCensus <= 0 || RT_ptd == nullptr)
++  {
++    return;
++  }
++  static const char *pbtNames[] = { "BLEND", "ADD", "MULTIPLY", "ADDALPHA", "FLEX", "TRANSPARENT" };
++  char buf[256];
++  _snprintf(buf, sizeof(buf), "pbt=%s tex:%s%s -> rt:%s sky=%d",
++    (RT_iBlendType >= 0 && RT_iBlendType <= 5) ? pbtNames[RT_iBlendType] : "?",
++    (RT_ptd->td_ulFlags & TEX_ALPHACHANNEL) ? "alpha" : "rgb",
++    RT_ptd->td_ctFrames > 1 ? " anim" : "",
++    isRasterized ? "RASTER_BLENDED" : "TRACED_ALPHA_TESTED", isSky ? 1 : 0);
++  buf[sizeof(buf) - 1] = 0;
++  std::string key = buf;
++  if (_srtGlobals.srt_iEffectCensus >= 2)
++  {
++    key += " | ";
++    key += (const char *)RT_ptd->GetName();
++  }
++  if (RT_ParticleCensusSeen.insert(key).second)
++  {
++    CPrintF("FXT-CENSUS particle %s\n", buf);
++    if (_srtGlobals.srt_iEffectCensus >= 2)
++    {
++      CPrintF("FXT-CENSUS-LOCAL   e.g. %s\n", (const char *)RT_ptd->GetName());
++    }
++  }
++}
+ 
+ // for ray traced particles
+ static CStaticStackArray<GFXVertex> RT_PlainVrtBuffer;
+@@ -263,6 +300,7 @@ void RT_Particle_PrepareTexture(CTextureObject *pto, ParticleBlendType pbt)
+   RT_bBlendEnable = false;
+   RT_eBlendSrc = RG_BLEND_FACTOR_ZERO;
+   RT_eBlendDst = RG_BLEND_FACTOR_ONE;
++  RT_iBlendType = (INDEX)pbt;
+ 
+   // determine blend type
+   switch (pbt)
+@@ -635,9 +673,14 @@ void RT_Particle_Flush()
+     bool isSky = RT_bCurrentIsBackground;
+ 
+     // SSTRE: PBT_TRANSPARENT is an alpha-tested, depth-writing blend in the raster path;
+-    // the rasterized RT path has no alpha test (it got blend ZERO/ONE = invisible), so trace it
++    // the rasterized RT path has no alpha test (it got blend ZERO/ONE = invisible), so trace it.
++    // FXT (M0.1, POC-82/83): additive particles keep their blend function; the per-texture
++    // alpha-test list turned them into lit, hard-edged, shadow-casting quads with one colour per flush.
++    // Integration (EXP-022 A1): isAlphaTested = (forced && !additive) || (colorFix && PBT_TRANSPARENT)
++    const bool isAdditive = RT_iBlendType == PBT_ADD || RT_iBlendType == PBT_ADDALPHA;
+     const bool isAlphaTested =
+-      RT_sCurrentScene->GetCustomInfo()->IsAlphaTestForcedForParticles(RT_ptd) ||
++      (RT_sCurrentScene->GetCustomInfo()->IsAlphaTestForcedForParticles(RT_ptd) &&
++       !(_srtGlobals.srt_iAdditiveEffectMode > 0 && isAdditive)) ||
+       (srt_bParticleColorFix && RT_bAlphaTest);
+ 
+     bool isRasterized = isSky || !isAlphaTested;
+@@ -650,6 +693,8 @@ void RT_Particle_Flush()
+       else              { RT_stats.ctFlushesTraced++; RT_stats.ctQuadsTraced += ctQuads; }
+     }
+ 
++    RT_ParticleCensusRecord(isRasterized, isSky);
++
+     if (isRasterized)
+     {
+       SSRT::CParticlesGeometry info = {};
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTParticles.cpp b/SamTSE/Sources/Engine/Raytracing/RTParticles.cpp
+index a14465d39a8502008f7bf9cc0cfc7570adfea2da..5c144780d1853375be5695aec1c28e71490a9bbd 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTParticles.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTParticles.cpp
+@@ -56,6 +56,43 @@ static bool           RT_bAlphaTest;
+ static bool           RT_bBlendEnable;
+ static RgBlendFactor  RT_eBlendSrc;
+ static RgBlendFactor  RT_eBlendDst;
++static INDEX          RT_iBlendType = -1;
++
++// FXT (M0.1, POC-82): diagnostic census of particle flushes in RT (srt_iEffectCensus).
++// Each distinct key is printed once; = 2 also prints a local line with a texture file name.
++#include <set>
++#include <string>
++static std::set<std::string> RT_ParticleCensusSeen;
++
++static void RT_ParticleCensusRecord(bool isRasterized, bool isSky)
++{
++  if (_srtGlobals.srt_iEffectCensus <= 0 || RT_ptd == nullptr)
++  {
++    return;
++  }
++  static const char *pbtNames[] = { "BLEND", "ADD", "MULTIPLY", "ADDALPHA", "FLEX", "TRANSPARENT" };
++  char buf[256];
++  _snprintf(buf, sizeof(buf), "pbt=%s tex:%s%s -> rt:%s sky=%d",
++    (RT_iBlendType >= 0 && RT_iBlendType <= 5) ? pbtNames[RT_iBlendType] : "?",
++    (RT_ptd->td_ulFlags & TEX_ALPHACHANNEL) ? "alpha" : "rgb",
++    RT_ptd->td_ctFrames > 1 ? " anim" : "",
++    isRasterized ? "RASTER_BLENDED" : "TRACED_ALPHA_TESTED", isSky ? 1 : 0);
++  buf[sizeof(buf) - 1] = 0;
++  std::string key = buf;
++  if (_srtGlobals.srt_iEffectCensus >= 2)
++  {
++    key += " | ";
++    key += (const char *)RT_ptd->GetName();
++  }
++  if (RT_ParticleCensusSeen.insert(key).second)
++  {
++    CPrintF("FXT-CENSUS particle %s\n", buf);
++    if (_srtGlobals.srt_iEffectCensus >= 2)
++    {
++      CPrintF("FXT-CENSUS-LOCAL   e.g. %s\n", (const char *)RT_ptd->GetName());
++    }
++  }
++}
+ 
+ // for ray traced particles
+ static CStaticStackArray<GFXVertex> RT_PlainVrtBuffer;
+@@ -263,6 +300,7 @@ void RT_Particle_PrepareTexture(CTextureObject *pto, ParticleBlendType pbt)
+   RT_bBlendEnable = false;
+   RT_eBlendSrc = RG_BLEND_FACTOR_ZERO;
+   RT_eBlendDst = RG_BLEND_FACTOR_ONE;
++  RT_iBlendType = (INDEX)pbt;
+ 
+   // determine blend type
+   switch (pbt)
+@@ -635,9 +673,14 @@ void RT_Particle_Flush()
+     bool isSky = RT_bCurrentIsBackground;
+ 
+     // SSTRE: PBT_TRANSPARENT is an alpha-tested, depth-writing blend in the raster path;
+-    // the rasterized RT path has no alpha test (it got blend ZERO/ONE = invisible), so trace it
++    // the rasterized RT path has no alpha test (it got blend ZERO/ONE = invisible), so trace it.
++    // FXT (M0.1, POC-82/83): additive particles keep their blend function; the per-texture
++    // alpha-test list turned them into lit, hard-edged, shadow-casting quads with one colour per flush.
++    // Integration (EXP-022 A1): isAlphaTested = (forced && !additive) || (colorFix && PBT_TRANSPARENT)
++    const bool isAdditive = RT_iBlendType == PBT_ADD || RT_iBlendType == PBT_ADDALPHA;
+     const bool isAlphaTested =
+-      RT_sCurrentScene->GetCustomInfo()->IsAlphaTestForcedForParticles(RT_ptd) ||
++      (RT_sCurrentScene->GetCustomInfo()->IsAlphaTestForcedForParticles(RT_ptd) &&
++       !(_srtGlobals.srt_iAdditiveEffectMode > 0 && isAdditive)) ||
+       (srt_bParticleColorFix && RT_bAlphaTest);
+ 
+     bool isRasterized = isSky || !isAlphaTested;
+@@ -650,6 +693,8 @@ void RT_Particle_Flush()
+       else              { RT_stats.ctFlushesTraced++; RT_stats.ctQuadsTraced += ctQuads; }
+     }
+ 
++    RT_ParticleCensusRecord(isRasterized, isSky);
++
+     if (isRasterized)
+     {
+       SSRT::CParticlesGeometry info = {};

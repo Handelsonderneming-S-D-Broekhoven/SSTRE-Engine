@@ -23,6 +23,12 @@ Applies to tx00100xt/SeriousSamClassic-VK at the commit pinned in [`upstream.loc
 | 0034 | Build RT particles only inside the RT particle pass (null-scene crash from first-person particles; TFE, TSE) | SSTRE (E5, EXP-018); changes a file ported from Serious-Engine-RT |
 | 0035 | TSE RT tuning: `[world 1_2_Palenque]` whitelists 25 static lights of the start cave (`cutscene_light` world positions; no texture paths) | SSTRE (E5, EXP-018) |
 | 0036 | TSE `GameMP/Controls.cpp`: existing player control profiles get the RT "Flashlight" button, bound to L if L is free | SSTRE (E5) |
+| 0037–0041 | RT legacy light conversion: static SE1 lights without a model become RT point/fill lights (`srt_iLegacyLights`, default 3), the `1_2_Palenque` cave light whitelist is removed, `srt_fExposureFloor`, light-budget priority (TFE, TSE) | SSTRE (LIGHT, EXP-020); changes files ported from Serious-Engine-RT |
+| 0042 | Aspect-safe menu canvas, console text scale, layout debug (`sam_iUILayout`, TFE, TSE) | SSTRE (UI1, EXP-024) |
+| 0043–0045 | First-person weapon: aspect-correct viewmodel FOV (all renderers), own RT projection, oriented generated normals (TFE, TSE) | SSTRE (WPN, EXP-026); 0043 touches a flagged file (below) |
+| 0046–0051 | Demo checkpoints for comparisons; RT particle pass raster parity, first-person chainsaw particles, particle census; `RgDrawFrameRasterizedParams` (gamma-space blending, depth behind refraction) for the SSTRE RTGL1 fork (TFE, TSE) | SSTRE (FXP, EXP-022); changes files ported from Serious-Engine-RT |
+| 0052–0058 | RT effect semantics: translucent brushes, additive effects (lightning), SE shading of effect models, effect census, storm shade scale for sun and sky, translucent model surfaces (TFE, TSE) | SSTRE (FXT, EXP-021); changes files ported from Serious-Engine-RT |
+| 0059–0060 | RT water medium from the camera sector content type (`srt_iUnderwaterMediumMode`, default 0) | SSTRE (FOG, EXP-027) |
 
 ## Code from the secondary upstream (ADR-0008 amendment A1)
 
@@ -40,3 +46,4 @@ Exported with 1 line of context (`--flagged-context 1`, ADR-0008 item 4). A flag
 | 0015 | `SamTFE/Scripts/Menu/RenderingOptions.cfg` | G4, retail-identical scripts | one `Include:` line; the RT options live in the new SSTRE file `SamTFE/SSTRE/Menu/RenderingOptionsRT.cfg` | lead, 2026-11-28 |
 | 0024 | `SamTSE/Scripts/Menu/RenderingOptions.cfg` | G4 | one `Include:` line (`SamTSE/SSTRE/Menu/RenderingOptionsRT.cfg`) | lead, 2026-11-28 |
 | 0027 | `SamTSE/Controls/00-Default.ctl` | G4, retail-identical controls | +7 lines: "Flashlight" button on L (the controls parser has no include) | lead, 2026-11-28 |
+| 0043 | `SamTFE/Sources/Entities/PlayerWeapons.es` | H6 | viewmodel FOV through the new engine function `GetViewmodelFOV` | **pending** (lead) |

@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 17:30:44 +0100
+Subject: [PATCH] harness(demo): optional demo checkpoints for render
+ comparisons (TFE+TSE)
+
+dem_strCheckpoints = "t0 t1 ..." freezes the demo timer at each listed
+demo time for dem_fCheckpointHold real seconds and logs
+SSTRE_CHECKPOINT / SSTRE_CHECKPOINT_END, so a harness can capture the
+same demo frame in every renderer. Empty by default: no behaviour change.
+
+(from m01/fxp d07ec23f)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Network/Network.cpp | 43 +++++++++++++++++++++++
+ SamTSE/Sources/Engine/Network/Network.cpp | 43 +++++++++++++++++++++++
+ 2 files changed, 86 insertions(+)
+
+diff --git a/SamTFE/Sources/Engine/Network/Network.cpp b/SamTFE/Sources/Engine/Network/Network.cpp
+index 660866a312216c82476c5745fd60d36e2987e474..9ada9e3082c0d338c3fb0ed5653d249fdf81d2b5 100644
+--- a/SamTFE/Sources/Engine/Network/Network.cpp
++++ b/SamTFE/Sources/Engine/Network/Network.cpp
+@@ -73,6 +73,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ 
+ #include <Engine/GameAgent/GameAgent.h>
+ 
++// SSTRE harness: demo checkpoints (see CNetworkLibrary::TimerLoop)
++static CTString dem_strCheckpoints = "";
++static FLOAT dem_fCheckpointHold = 5.0f;
++
+ 
+ // pointer to global instance of the only game object in the application
+ CNetworkLibrary *_pNetwork= NULL;
+@@ -758,6 +762,9 @@ void CNetworkLibrary::Init(const CTString &strGameID)
+ 
+   _pShell->DeclareSymbol("user FLOAT dem_tmTimer;",         (void *)&ga_fDemoTimer);
+   _pShell->DeclareSymbol("user FLOAT dem_fSyncRate;",       (void *)&ga_fDemoSyncRate);
++  // SSTRE harness: demo checkpoints (render comparisons), off by default
++  _pShell->DeclareSymbol("user CTString dem_strCheckpoints;", (void *)&dem_strCheckpoints);
++  _pShell->DeclareSymbol("user FLOAT dem_fCheckpointHold;",  (void *)&dem_fCheckpointHold);
+   _pShell->DeclareSymbol("user FLOAT dem_fRealTimeFactor;", (void *)&ga_fDemoRealTimeFactor);
+   _pShell->DeclareSymbol("user FLOAT gam_fRealTimeFactor;", (void *)&ga_fGameRealTimeFactor);
+ 
+@@ -1975,6 +1982,42 @@ void CNetworkLibrary::MainLoop(void)
+       ga_fDemoTimer += 1.0f/ga_fDemoSyncRate;
+     }
+   }
++  // SSTRE harness: freeze the demo timer at each time listed in dem_strCheckpoints
++  // for dem_fCheckpointHold real seconds, and log it, so that all renderers can be
++  // captured at the same demo time. No effect when dem_strCheckpoints is empty.
++  if (ga_bDemoPlay && dem_strCheckpoints != "") {
++    static CTString strLast;
++    static INDEX iNext = 0;
++    static BOOL bHolding = FALSE;
++    static CTimerValue tvHoldStart;
++    if (strLast != dem_strCheckpoints) { strLast = dem_strCheckpoints; iNext = 0; bHolding = FALSE; }
++    // find the iNext-th number in the list
++    const char *pch = (const char *)dem_strCheckpoints;
++    FLOAT fCheckpoint = -1.0f;
++    for (INDEX i = 0; i <= iNext; i++) {
++      char *pchEnd = NULL;
++      const double d = strtod(pch, &pchEnd);
++      if (pchEnd == pch) { fCheckpoint = -1.0f; break; }
++      fCheckpoint = (FLOAT)d;
++      pch = pchEnd;
++    }
++    if (fCheckpoint >= 0.0f) {
++      if (bHolding) {
++        ga_fDemoTimer = fCheckpoint;
++        if ((tvNow - tvHoldStart).GetSeconds() >= dem_fCheckpointHold) {
++          CPrintF("SSTRE_CHECKPOINT_END %d\n", iNext);
++          bHolding = FALSE;
++          iNext++;
++        }
++      } else if (ga_fDemoTimer >= fCheckpoint) {
++        ga_fDemoTimer = fCheckpoint;
++        bHolding = TRUE;
++        tvHoldStart = tvNow;
++        CPrintF("SSTRE_CHECKPOINT %d %.2f\n", iNext, fCheckpoint);
++      }
++    }
++  }
++
+   // remember the demo timer
+   ga_tvDemoTimerLastTime = tvNow;
+ 
+diff --git a/SamTSE/Sources/Engine/Network/Network.cpp b/SamTSE/Sources/Engine/Network/Network.cpp
+index 660866a312216c82476c5745fd60d36e2987e474..9ada9e3082c0d338c3fb0ed5653d249fdf81d2b5 100644
+--- a/SamTSE/Sources/Engine/Network/Network.cpp
++++ b/SamTSE/Sources/Engine/Network/Network.cpp
+@@ -73,6 +73,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ 
+ #include <Engine/GameAgent/GameAgent.h>
+ 
++// SSTRE harness: demo checkpoints (see CNetworkLibrary::TimerLoop)
++static CTString dem_strCheckpoints = "";
++static FLOAT dem_fCheckpointHold = 5.0f;
++
+ 
+ // pointer to global instance of the only game object in the application
+ CNetworkLibrary *_pNetwork= NULL;
+@@ -758,6 +762,9 @@ void CNetworkLibrary::Init(const CTString &strGameID)
+ 
+   _pShell->DeclareSymbol("user FLOAT dem_tmTimer;",         (void *)&ga_fDemoTimer);
+   _pShell->DeclareSymbol("user FLOAT dem_fSyncRate;",       (void *)&ga_fDemoSyncRate);
++  // SSTRE harness: demo checkpoints (render comparisons), off by default
++  _pShell->DeclareSymbol("user CTString dem_strCheckpoints;", (void *)&dem_strCheckpoints);
++  _pShell->DeclareSymbol("user FLOAT dem_fCheckpointHold;",  (void *)&dem_fCheckpointHold);
+   _pShell->DeclareSymbol("user FLOAT dem_fRealTimeFactor;", (void *)&ga_fDemoRealTimeFactor);
+   _pShell->DeclareSymbol("user FLOAT gam_fRealTimeFactor;", (void *)&ga_fGameRealTimeFactor);
+ 
+@@ -1975,6 +1982,42 @@ void CNetworkLibrary::MainLoop(void)
+       ga_fDemoTimer += 1.0f/ga_fDemoSyncRate;
+     }
+   }
++  // SSTRE harness: freeze the demo timer at each time listed in dem_strCheckpoints
++  // for dem_fCheckpointHold real seconds, and log it, so that all renderers can be
++  // captured at the same demo time. No effect when dem_strCheckpoints is empty.
++  if (ga_bDemoPlay && dem_strCheckpoints != "") {
++    static CTString strLast;
++    static INDEX iNext = 0;
++    static BOOL bHolding = FALSE;
++    static CTimerValue tvHoldStart;
++    if (strLast != dem_strCheckpoints) { strLast = dem_strCheckpoints; iNext = 0; bHolding = FALSE; }
++    // find the iNext-th number in the list
++    const char *pch = (const char *)dem_strCheckpoints;
++    FLOAT fCheckpoint = -1.0f;
++    for (INDEX i = 0; i <= iNext; i++) {
++      char *pchEnd = NULL;
++      const double d = strtod(pch, &pchEnd);
++      if (pchEnd == pch) { fCheckpoint = -1.0f; break; }
++      fCheckpoint = (FLOAT)d;
++      pch = pchEnd;
++    }
++    if (fCheckpoint >= 0.0f) {
++      if (bHolding) {
++        ga_fDemoTimer = fCheckpoint;
++        if ((tvNow - tvHoldStart).GetSeconds() >= dem_fCheckpointHold) {
++          CPrintF("SSTRE_CHECKPOINT_END %d\n", iNext);
++          bHolding = FALSE;
++          iNext++;
++        }
++      } else if (ga_fDemoTimer >= fCheckpoint) {
++        ga_fDemoTimer = fCheckpoint;
++        bHolding = TRUE;
++        tvHoldStart = tvNow;
++        CPrintF("SSTRE_CHECKPOINT %d %.2f\n", iNext, fCheckpoint);
++      }
++    }
++  }
++
+   // remember the demo timer
+   ga_tvDemoTimerLastTime = tvNow;
+ 

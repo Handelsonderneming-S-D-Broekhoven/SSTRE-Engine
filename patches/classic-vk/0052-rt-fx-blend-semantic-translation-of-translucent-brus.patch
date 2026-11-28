@@ -1,0 +1,1212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 17:58:55 +0100
+Subject: [PATCH] rt(fx): blend-semantic translation of translucent brushes,
+ effect census
+
+Serious-Engine-RT ray traces every translucent portal polygon as an
+alpha-tested surface. RTGL1's albedo combiner starts from white, so a
+first layer with ADD blending becomes pure white albedo, and the alpha
+test keeps every texel with (avg(rgb)*a + a) >= 0.5: additive and
+partially transparent legacy surfaces turn into opaque, lit,
+shadow-casting white geometry.
+
+- srt_iTranslucentBrushMode (default 1; 0 = previous behaviour):
+  translucent portal polygons whose first layer blends ADD or SHADE, or
+  ALPHA without a texture alpha channel or with partial layer alpha, are
+  rasterized per layer with their SE blend function, depth-tested
+  against the ray-traced depth, without depth writes, and are not part
+  of the ray-traced scene. Cut-outs (alpha channel, full layer alpha)
+  stay alpha-tested. The parts are cached at scene upload and uploaded
+  each frame for the brush entities the RT culling visits.
+  Ray-traced geometry with an ADD first layer uses the texture as base
+  colour instead of white.
+- srt_iAdditiveEffectMode (default 1; 0 = previous behaviour): model
+  surfaces with STT_ADD/STT_MULTIPLY are never forced to alpha test by
+  the per-texture tuning list.
+- Fix: a translucent entity (opacity < 1) changed the world's shared
+  texture blending table through a reference; use a local copy as
+  CRenderer::MakeScreenPolygon does.
+- srt_iEffectCensus (diagnostic, default 0): prints per-scene
+  aggregates of non-opaque brush polygons (flags, per-layer blend,
+  texture properties, RT class) and each distinct model surface class;
+  2 adds local lines with file names (not for publication).
+
+TFE and TSE trees are identical.
+
+(from m01/fxt e60381d3)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Sources/Engine/Raytracing/RTBrushes.cpp   | 180 +++++++++++++++++-
+ SamTFE/Sources/Engine/Raytracing/RTModels.cpp |  48 ++++-
+ .../Sources/Engine/Raytracing/RTProcessing.h  |   2 +
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     |   3 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  11 ++
+ .../Sources/Engine/Raytracing/SSRTObjects.h   |   2 +
+ SamTFE/Sources/Engine/Raytracing/Scene.cpp    |   5 +
+ .../Engine/Raytracing/SceneBrushes.cpp        | 104 ++++++++++
+ .../Sources/Engine/Raytracing/SceneBrushes.h  |  20 ++
+ .../Sources/Engine/Raytracing/RTBrushes.cpp   | 180 +++++++++++++++++-
+ SamTSE/Sources/Engine/Raytracing/RTModels.cpp |  48 ++++-
+ .../Sources/Engine/Raytracing/RTProcessing.h  |   2 +
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     |   3 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  11 ++
+ .../Sources/Engine/Raytracing/SSRTObjects.h   |   2 +
+ SamTSE/Sources/Engine/Raytracing/Scene.cpp    |   5 +
+ .../Engine/Raytracing/SceneBrushes.cpp        | 104 ++++++++++
+ .../Sources/Engine/Raytracing/SceneBrushes.h  |  20 ++
+ 18 files changed, 736 insertions(+), 14 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp b/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp
+index 369781e5691dea86d31623d9942d011f6a2612ec..3522c46b336010c39bbdad23042bd3b8951682b3 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp
+@@ -78,11 +78,165 @@ struct RT_TextureLayerBlending
+   COLOR layerColor[MAX_BRUSH_TEXTURE_COUNT];
+ };
+ 
++// FXT (M0.1, POC-80): diagnostic census of non-opaque brush polygons.
++// srt_iEffectCensus = 1 prints aggregates (flags, per-layer blend, texture properties, RT class)
++// once per scene upload; = 2 additionally prints one local line per key with a texture file name.
++#include <map>
++#include <string>
+ 
+-static bool RT_ShouldBeRasterized(uint32_t bpofFlags)
++struct RT_CensusValue
+ {
+-  // check comments in RT_GetPassThroughType
+-  return false; // bpofFlags & BPOF_TRANSLUCENT;
++  uint32_t count = 0;
++  double size = 0;
++  std::string example;
++};
++static std::map<std::string, RT_CensusValue> RT_BrushCensus;
++static bool RT_bBrushCensusActive = false;
++
++void RT_BrushCensusBegin()
++{
++  RT_BrushCensus.clear();
++  RT_bBrushCensusActive = _srtGlobals.srt_iEffectCensus > 0;
++}
++
++static const char *RT_CensusBlendName(UBYTE b)
++{
++  switch (b & STXF_BLEND_MASK)
++  {
++    case STXF_BLEND_OPAQUE: return "OPAQUE";
++    case STXF_BLEND_ALPHA:  return "ALPHA";
++    case STXF_BLEND_ADD:    return "ADD";
++    case STXF_BLEND_SHADE:  return "SHADE";
++    default:                return "?";
++  }
++}
++
++static bool RT_IsTranslucentRasterized(uint32_t bpofFlags, const UBYTE *layerBlend, const COLOR *layerColor, CBrushPolygonTexture *const *textures);
++
++static void RT_CensusRecordPolygon(CBrushPolygon &polygon, const RT_TextureLayerBlending &bl, uint32_t rtFlags, float fOpacity)
++{
++  if (!RT_bBrushCensusActive)
++  {
++    return;
++  }
++
++  const ULONG f = polygon.bpo_ulFlags;
++  const bool l0NonOpaque = polygon.bpo_abptTextures[0].bpt_toTexture.GetData() != nullptr &&
++                           (bl.layerBlendingType[0] & STXF_BLEND_MASK) != STXF_BLEND_OPAQUE;
++
++  if (!(f & (BPOF_TRANSLUCENT | BPOF_TRANSPARENT | BPOF_PORTAL)) && !l0NonOpaque && fOpacity >= 1)
++  {
++    return;
++  }
++
++  char buf[512];
++  int n = _snprintf(buf, sizeof(buf), "flags[%s%s%s%s%s%s%s] opacity<1:%d",
++    (f & BPOF_PORTAL) ? "PORTAL " : "",
++    (f & BPOF_TRANSLUCENT) ? "TRANSLUCENT " : "",
++    (f & BPOF_TRANSPARENT) ? "TRANSPARENT " : "",
++    (f & BPOF_FULLBRIGHT) ? "FULLBRIGHT " : "",
++    (f & BPOF_DOESNOTCASTSHADOW) ? "NOCASTSHADOW " : "",
++    (f & BPOF_PASSABLE) ? "PASSABLE " : "",
++    (f & BPOF_DETAILPOLYGON) ? "DETAIL " : "",
++    fOpacity < 1 ? 1 : 0);
++
++  std::string example;
++  for (INDEX i = 0; i < MAX_BRUSH_TEXTURE_COUNT; i++)
++  {
++    CTextureObject &to = polygon.bpo_abptTextures[i].bpt_toTexture;
++    CTextureData *td = (CTextureData *)to.GetData();
++    if (td == nullptr)
++    {
++      continue;
++    }
++    const UBYTE layerAlpha = (UBYTE)(bl.layerColor[i] & CT_AMASK);
++    n += _snprintf(buf + n, sizeof(buf) - n, " L%d[%s a=%s tex:%s%s%s%s]",
++      (int)i, RT_CensusBlendName(bl.layerBlendingType[i]),
++      layerAlpha == 255 ? "1" : (layerAlpha == 0 ? "0" : "part"),
++      (td->td_ulFlags & TEX_ALPHACHANNEL) ? "alpha " : "rgb ",
++      (td->td_ulFlags & TEX_TRANSPARENT) ? "1bit " : "",
++      td->td_ptegEffect != nullptr ? "effect " : "",
++      td->td_ctFrames > 1 ? "anim" : "");
++    if (i == 0)
++    {
++      example = (const char *)td->GetName();
++    }
++  }
++
++  CBrushPolygonTexture *ptex[MAX_BRUSH_TEXTURE_COUNT] = { &polygon.bpo_abptTextures[0], &polygon.bpo_abptTextures[1], &polygon.bpo_abptTextures[2] };
++  const char *rtClass =
++    (rtFlags & BPOF_TRANSPARENT) ? "ALPHA_TESTED" :
++    RT_IsTranslucentRasterized(rtFlags, bl.layerBlendingType, bl.layerColor, ptex) ? "RASTER_BLENDED(translucent)" :
++    (rtFlags & BPOF_TRANSLUCENT) ? "ALPHA_TESTED(translucent)" : "OPAQUE";
++  _snprintf(buf + n, sizeof(buf) - n, " -> rt:%s", rtClass);
++  buf[sizeof(buf) - 1] = 0;
++
++  RT_CensusValue &v = RT_BrushCensus[buf];
++  v.count++;
++  v.size += polygon.bpo_boxBoundingBox.Size().Length();
++  if (v.example.empty())
++  {
++    v.example = example;
++  }
++}
++
++void RT_BrushCensusPrint()
++{
++  RT_bBrushCensusActive = false;
++  if (_srtGlobals.srt_iEffectCensus <= 0)
++  {
++    RT_BrushCensus.clear();
++    return;
++  }
++  CPrintF("FXT-CENSUS brushes: %d keys (srt_iTranslucentBrushMode=%d)\n", (int)RT_BrushCensus.size(), (int)_srtGlobals.srt_iTranslucentBrushMode);
++  for (const auto &kv : RT_BrushCensus)
++  {
++    CPrintF("FXT-CENSUS polys=%u sumdiag=%.0f %s\n", kv.second.count, kv.second.size, kv.first.c_str());
++    if (_srtGlobals.srt_iEffectCensus >= 2)
++    {
++      CPrintF("FXT-CENSUS-LOCAL   e.g. %s\n", kv.second.example.c_str());
++    }
++  }
++  RT_BrushCensus.clear();
++}
++
++
++
++// FXT (M0.1, POC-80/81): semantic class of a translucent portal polygon from its SE blend state.
++// Serious-Engine-RT ray traces every translucent portal as an alpha-tested surface (see
++// RT_GetPassThroughType); RTGL1's albedo combiner then makes a first layer with ADD blending pure white
++// (dst starts at 1) and the alpha test keeps every texel with (avg(rgb)*a + a) >= 0.5, so additive light
++// volumes become opaque, lit, shadow-casting white boxes. Cut-out textures (alpha channel, full layer
++// alpha) keep the alpha-tested ray-traced path, which matches SE's look for lattices and foliage.
++static bool RT_IsTranslucentRasterized(uint32_t bpofFlags, const UBYTE *layerBlend, const COLOR *layerColor, CBrushPolygonTexture *const *textures)
++{
++  if (_srtGlobals.srt_iTranslucentBrushMode <= 0 || !(bpofFlags & BPOF_TRANSLUCENT) || (bpofFlags & BPOF_TRANSPARENT))
++  {
++    return false;
++  }
++  if (textures[0] == nullptr)
++  {
++    return false;
++  }
++  CTextureData *td = (CTextureData *)textures[0]->bpt_toTexture.GetData();
++  if (td == nullptr)
++  {
++    return false;
++  }
++  switch (layerBlend[0] & STXF_BLEND_MASK)
++  {
++    case STXF_BLEND_ADD:
++    case STXF_BLEND_SHADE:
++      return true;
++    case STXF_BLEND_ALPHA:
++    {
++      const UBYTE a = (UBYTE)(layerColor[0] & CT_AMASK);
++      const bool cutout = (td->td_ulFlags & TEX_ALPHACHANNEL) && a == 255;
++      return !cutout;
++    }
++    default:
++      return false;
++  }
+ }
+ 
+ 
+@@ -192,7 +346,8 @@ static void RT_FlushBrushInfo(CEntity *penBrush, uint32_t brushPartIndex, const
+   bool isRasterizedSky = isSky;
+ 
+   bool isRasterized =
+-    (!f.isWater && RT_ShouldBeRasterized(f.polygonFlags)) ||
++    (!f.isWater && !f.isMirror && !f.isWarpPortal &&
++     RT_IsTranslucentRasterized(f.polygonFlags, f.blending.layerBlendingType, f.blending.layerColor, f.textures)) ||
+     isRasterizedSky;
+ 
+   if (f.isMirror)
+@@ -275,10 +430,19 @@ static void RT_FlushBrushInfo(CEntity *penBrush, uint32_t brushPartIndex, const
+     // layer blending
+     auto blendType = RT_GetMaterialBlendType(f.blending.layerBlendingType[iSrcIndex]);
+ 
++    // FXT (M0.1): RTGL1's albedo combiner starts from white, so an ADD first layer of ray-traced
++    // geometry becomes white albedo; the texture itself is the base colour of such a surface
++    if (_srtGlobals.srt_iTranslucentBrushMode > 0 && !isRasterized && iDstIndex == 0 &&
++        blendType == RG_GEOMETRY_MATERIAL_BLEND_TYPE_ADD)
++    {
++      blendType = RG_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
++    }
++
+     // layer color
+     GFXColor gcolor = GFXColor(f.blending.layerColor[iSrcIndex]);
+     Vector<FLOAT, 4> fcolor = { (float)gcolor.ub.r, (float)gcolor.ub.g , (float)gcolor.ub.b, (float)gcolor.ub.a };
+     fcolor /= 255.0f;
++    brushInfo.rasterLayerColors[iDstIndex] = fcolor;
+ 
+   #ifdef IGNORE_BRUSH_COLOR
+     fcolor(1) = 1.0f;
+@@ -744,12 +908,14 @@ static void RT_CollectSectorPolygons(CBrushSector &bscSector, CEntity *penBrush,
+         COLOR colorLayer = layerTexture.s.bpt_colColor;
+ 
+         const float fOpacity = brush->br_penEntity->GetOpacity();
++        // FXT: a local copy, as in CRenderer::MakeScreenPolygon; the reference used before changed the
++        // world's shared texture blending table for every polygon using this blending
++        UBYTE layerBlending = tb.tb_ubBlendingType;
+ 
+         // process transparency color
+         if (fOpacity < 1)
+         {
+           const SLONG slOpacity = NormFloatToByte(fOpacity);
+-          UBYTE &layerBlending = tb.tb_ubBlendingType;
+ 
+           // if texture is opaque
+           if ((layerBlending & STXF_BLEND_MASK) == 0)
+@@ -773,7 +939,7 @@ static void RT_CollectSectorPolygons(CBrushSector &bscSector, CEntity *penBrush,
+ 
+         colorLayer = MulColors(colorLayer, tb.tb_colMultiply);
+ 
+-        curBlending.layerBlendingType[i] = tb.tb_ubBlendingType;
++        curBlending.layerBlendingType[i] = layerBlending;
+         curBlending.layerColor[i] = colorLayer;
+       }
+     }
+@@ -786,6 +952,8 @@ static void RT_CollectSectorPolygons(CBrushSector &bscSector, CEntity *penBrush,
+   #pragma endregion
+ 
+ 
++    RT_CensusRecordPolygon(polygon, curBlending, polygonFlags, brush->br_penEntity->GetOpacity());
++
+     RT_PolygonBatchEntry e = {};
+     e.polygon = &polygon;
+     for (uint32_t i = 0; i < MAX_BRUSH_TEXTURE_COUNT; i++)
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+index 9897b5f78c2dd8b653955dd42e22792ff82a12d4..28ad01dfc6266bca8781960eed5b95b41af1ae58 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -90,6 +90,47 @@ static bool RT_ShouldBeRasterized(SurfaceTranslucencyType stt, bool forceAlphaTe
+ }
+ 
+ 
++
++
++// FXT (M0.1, POC-80): diagnostic census of model surface classes in RT (srt_iEffectCensus).
++// Each distinct key is printed once; = 2 also prints a local line with a texture file name.
++#include <Engine/Base/Timer.h>
++#include <set>
++#include <string>
++static std::set<std::string> RT_ModelCensusSeen;
++
++static void RT_ModelCensusRecord(int stt, bool forceTranslucency, bool isFullBright, CTextureData *td, const SSRT::CModelGeometry &mi)
++{
++  if (_srtGlobals.srt_iEffectCensus <= 0 || mi.isSky)
++  {
++    return;
++  }
++  static const char *sttNames[] = { "OPAQUE", "TRANSLUCENT", "ALPHAGOURAUD", "ADD", "TRANSPARENT", "MULTIPLY" };
++  char buf[384];
++  _snprintf(buf, sizeof(buf), "stt=%s forceTransl=%d fullbright=%d tex:%s -> rt:%s pass=%d blend=%d(%d,%d) emissive=%d",
++    (stt >= 0 && stt <= 5) ? sttNames[stt] : "?", forceTranslucency ? 1 : 0, isFullBright ? 1 : 0,
++    td == nullptr ? "none" : ((td->td_ulFlags & TEX_ALPHACHANNEL) ? "alpha" : "rgb"),
++    mi.isRasterized ? "RASTER" : "TRACED", (int)mi.passThroughType,
++    mi.blendEnable ? 1 : 0, (int)mi.blendSrc, (int)mi.blendDst, mi.isEmissive ? 1 : 0);
++  buf[sizeof(buf) - 1] = 0;
++  std::string key = buf;
++  if (_srtGlobals.srt_iEffectCensus >= 2 && td != nullptr)
++  {
++    key += " | ";
++    key += (const char *)td->GetName();
++  }
++  if (RT_ModelCensusSeen.insert(key).second)
++  {
++    CPrintF("FXT-CENSUS model %s\n", buf);
++    if (_srtGlobals.srt_iEffectCensus >= 2 && td != nullptr)
++    {
++      CPrintF("FXT-CENSUS-LOCAL   e.g. %s t=%.1f pos=(%.0f %.0f %.0f) col=(%.2f %.2f %.2f %.2f)\n", (const char *)td->GetName(),
++        _pTimer->CurrentTick(), mi.absPosition(1), mi.absPosition(2), mi.absPosition(3),
++        mi.color(1), mi.color(2), mi.color(3), mi.color(4));
++    }
++  }
++}
++
+ static void RT_SetBlend(bool &blendEnable, RgBlendFactor &blendSrc, RgBlendFactor &blendDst, SurfaceTranslucencyType stt, bool forceTranslucency = false)
+ {
+   if (stt == STT_TRANSLUCENT || (forceTranslucency && ((stt == STT_OPAQUE) || (stt == STT_TRANSPARENT))))
+@@ -455,7 +496,10 @@ static void FlushModelInfo(ULONG entityID,
+   modelInfo.isRasterized = RT_ShouldBeRasterized(stt, forceAlphaTestOriginally) || isRasterizedSky;
+ 
+   // if alpha test forced by the texture
+-  if (modelInfo.passThroughType != RG_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED || modelInfo.isRasterized)
++  // (FXT M0.1: not for additive/multiplicative surfaces when srt_iAdditiveEffectMode > 0)
++  const bool isAdditiveSurface = stt == STT_ADD || stt == STT_MULTIPLY;
++  if ((modelInfo.passThroughType != RG_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED || modelInfo.isRasterized) &&
++      !(_srtGlobals.srt_iAdditiveEffectMode > 0 && isAdditiveSurface && !isRasterizedSky))
+   {
+     if (pScene->GetCustomInfo()->IsAlphaTestForced(to))
+     {
+@@ -575,6 +619,8 @@ static void FlushModelInfo(ULONG entityID,
+   }
+ 
+ 
++  RT_ModelCensusRecord((int)stt, forceTranslucency, isFullBright, td, modelInfo);
++
+   // ignore rasterized parts of first person viewer
+   bool isRasterizedFirstPerson = modelInfo.visibilityType == RG_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON_VIEWER && modelInfo.isRasterized;
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTProcessing.h b/SamTFE/Sources/Engine/Raytracing/RTProcessing.h
+index ee09d385fb6a94566815007552a04bfbd33e2e01..913d497d0c934e154aa1e740ffd02391f54d1d0b 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTProcessing.h
++++ b/SamTFE/Sources/Engine/Raytracing/RTProcessing.h
+@@ -33,6 +33,8 @@ void RT_CheckWarpPortalsAndMirrors(CEntity *penBrush, SSRT::Scene *pScene);
+ void RT_UpdateBrushTexCoords(CEntity *penBrush, SSRT::Scene *pScene);
+ void RT_BrushProcessingClear();
+ void RT_PrintBrushPolygonInfo(SSRT::Scene *pScene);
++void RT_BrushCensusBegin();
++void RT_BrushCensusPrint();
+ 
+ void RT_AddModelEntity(CEntity *penModel, SSRT::Scene *pScene);
+ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId, FLOAT fovH, FLOAT nearClip, SSRT::Scene *pScene);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index dded9e6fac5503fbbe1bd4a3afe5322f362a5a96..e057681ccdcacbaf188db4d24afa9206604e1c00 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -64,6 +64,9 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("           user INDEX srt_bShowMotionVectors;", &_srtGlobals.srt_bShowMotionVectors);
+   _pShell->DeclareSymbol("           user INDEX srt_bReloadShaders;", &_srtGlobals.srt_bReloadShaders);
+   _pShell->DeclareSymbol("           user INDEX srt_bPrintBrushPolygonInfo;", &_srtGlobals.srt_bPrintBrushPolygonInfo);
++  _pShell->DeclareSymbol("           user INDEX srt_iEffectCensus;", &_srtGlobals.srt_iEffectCensus);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentBrushMode;", &_srtGlobals.srt_iTranslucentBrushMode);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iAdditiveEffectMode;", &_srtGlobals.srt_iAdditiveEffectMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTexturesOriginalSRGB;", &_srtGlobals.srt_bTexturesOriginalSRGB);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreDynamicTexCoords;", &_srtGlobals.srt_bIgnoreDynamicTexCoords);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreWaterEffectTextureUpdates;", &_srtGlobals.srt_bIgnoreWaterEffectTextureUpdates);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index df2d1e8ae58d4d6687cd305a9931fae15088e6bf..2d3147a23f1685208e8ab25f42bd62965eef1f21 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -35,6 +35,17 @@ struct SSRTGlobals
+ 
+   INDEX srt_bReloadShaders = 0;
+   INDEX srt_bPrintBrushPolygonInfo = 0;
++  INDEX srt_iEffectCensus = 0;
++  // FXT (M0.1): 0 = Serious-Engine-RT behaviour (translucent portal polygons are ray traced as
++  // alpha-tested, lit, shadow-casting surfaces); 1 = translate by SE blend semantics: translucent
++  // portal polygons whose first layer blends ADD or SHADE, or ALPHA without a texture alpha channel
++  // or with partial layer alpha, are rasterized with their SE blend function, depth-tested against
++  // the ray-traced depth, not written to depth and not part of the ray-traced scene.
++  INDEX srt_iTranslucentBrushMode = 1;
++  // FXT (M0.1): 0 = Serious-Engine-RT behaviour (per-texture alpha-test lists also apply to additive
++  // particles and models); 1 = additive/multiplicative effects (particles PBT_ADD/PBT_ADDALPHA,
++  // model surfaces STT_ADD/STT_MULTIPLY) are always rasterized with their blend function.
++  INDEX srt_iAdditiveEffectMode = 1;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+   // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h b/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
+index 8b1834c1ed54a93387a949efd9d0f1c23cc9821c..ab8f646c3a3efa8b333d8228b6d9a2874f7446c9 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
+@@ -106,6 +106,8 @@ struct CBrushGeometry : public CAbstractGeometry
+   // one color per material
+   Vector<FLOAT, 4>              layerColors[3];
+   RgGeometryMaterialBlendType   layerBlendings[3];
++  // FXT: unmodified SE layer colours (RGBA) for rasterized translucent parts
++  Vector<FLOAT, 4>              rasterLayerColors[3];
+ 
+   bool                isMovable = false;
+   CTextureObject      *textureObjects[3];
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.cpp b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+index 50c71a5843a509da1811d15e5224073569daa0b5..2116147ef4ccb992123b418247b1cc1ae97051b3 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+@@ -496,6 +496,8 @@ void SSRT::Scene::ProcessBrushes()
+   // but movable brushes have dynamic transformation 
+   // and they'll be updated on a frame start
+ 
++  RT_BrushCensusBegin();
++
+   FOREACHINDYNAMICCONTAINER(pWorld->wo_cenEntities, CEntity, iten)
+   {
+     // if it is any brush
+@@ -507,6 +509,7 @@ void SSRT::Scene::ProcessBrushes()
+   }
+ 
+   RT_BrushProcessingClear();
++  RT_BrushCensusPrint();
+ 
+   // submit
+   r = rgSubmitStaticGeometries(instance);
+@@ -559,6 +562,8 @@ void SSRT::Scene::ProcessDynamicGeometry()
+   RT_AddModelEntitiesAroundViewer(this);
+   RT_AddPotentialLightSources(this);
+ 
++  pSceneBrushes->UploadRasterizedTranslucent();
++
+   RT_PrintBrushPolygonInfo(this);
+ }
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/SceneBrushes.cpp b/SamTFE/Sources/Engine/Raytracing/SceneBrushes.cpp
+index 09300515519c047f9cd18ea3a523440e561d383f..29d7a4b4934a4a22e8c17697f985d80e8e376d0a 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SceneBrushes.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SceneBrushes.cpp
+@@ -165,6 +165,31 @@ void SSRT::SceneBrushes::RegisterBrush(const CBrushGeometry &brush)
+       return;
+     }
+   }
++  else if (!brush.isSky)
++  {
++    // FXT: rasterized translucent part; keep a copy, it is uploaded every frame it is visible
++    RasterizedPart part;
++    part.isMovable = brush.isMovable;
++    Utils::CopyTransform(part.transform, brush);
++    const GFXVertex *v = (const GFXVertex *)brush.vertices;
++    part.vertices.assign(v, v + brush.vertexCount);
++    const INDEX *ind = (const INDEX *)brush.indices;
++    part.indices.assign(ind, ind + brush.indexCount);
++    for (uint32_t i = 0; i < 3; i++)
++    {
++      part.textureObjects[i] = brush.textureObjects[i];
++      part.textures[i] = brush.textures[i];
++      part.colors[i] = brush.rasterLayerColors[i];
++      part.blendings[i] = brush.layerBlendings[i];
++      if (brush.textures[i] != nullptr && brush.texCoordLayers[i] != nullptr)
++      {
++        const GFXTexCoord *t = (const GFXTexCoord *)brush.texCoordLayers[i];
++        part.texCoords[i].assign(t, t + brush.vertexCount);
++      }
++    }
++    entityToRasterizedParts[brush.entityID].push_back(std::move(part));
++    return;
++  }
+   else
+   {
+     // for now, no other brushes except background should be drawn with rasterization;
+@@ -440,6 +465,13 @@ void SSRT::SceneBrushes::Update(CEntity *pBrushEntity, Scene *pScene)
+ 
+   ULONG entityId = pBrushEntity->en_ulID;
+ 
++  // FXT: mark rasterized translucent parts for this frame (Update may run once per visible sector)
++  if (!entityToRasterizedParts.empty() && !(pBrushEntity->en_ulFlags & ENF_HIDDEN) &&
++      entityToRasterizedParts.find(entityId) != entityToRasterizedParts.end())
++  {
++    rasterizedPending[entityId] = pBrushEntity;
++  }
++
+ 
+   {
+     // if it's rasterized
+@@ -489,6 +521,78 @@ void SSRT::SceneBrushes::Update(CEntity *pBrushEntity, Scene *pScene)
+   bRefreshMovableStates = false;
+ }
+ 
++void SSRT::SceneBrushes::UploadRasterizedTranslucent()
++{
++  for (const auto &pending : rasterizedPending)
++  {
++    const auto it = entityToRasterizedParts.find(pending.first);
++    if (it == entityToRasterizedParts.end())
++    {
++      continue;
++    }
++
++    for (const RasterizedPart &part : it->second)
++    {
++      RgRasterizedGeometryVertexArrays vertInfo = {};
++      vertInfo.pVertexData = part.vertices.data();
++      vertInfo.pColorData = nullptr;
++      vertInfo.vertexStride = sizeof(GFXVertex);
++      vertInfo.texCoordStride = sizeof(GFXTexCoord);
++      vertInfo.colorStride = sizeof(GFXColor);
++
++      RgRasterizedGeometryUploadInfo info = {};
++      info.renderType = RG_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
++      info.vertexCount = (uint32_t)part.vertices.size();
++      info.pArrays = &vertInfo;
++      info.indexCount = (uint32_t)part.indices.size();
++      info.pIndexData = part.indices.data();
++
++      if (part.isMovable)
++      {
++        Utils::CopyTransform(info.transform, pending.second->GetLerpedPlacement());
++      }
++      else
++      {
++        info.transform = part.transform;
++      }
++
++      // each layer separately with its SE blend function, like the SE translucent pass
++      for (uint32_t i = 0; i < 3; i++)
++      {
++        if (part.textures[i] == nullptr || part.texCoords[i].empty())
++        {
++          continue;
++        }
++
++        vertInfo.pTexCoordData = part.texCoords[i].data();
++        info.color = { part.colors[i](1), part.colors[i](2), part.colors[i](3), part.colors[i](4) };
++        const INDEX frame = part.textureObjects[i] != nullptr ? part.textureObjects[i]->GetFrame() : 0;
++        info.material = pTextureUploader->GetMaterial(part.textures[i], frame);
++
++        // depth-tested against the ray-traced depth, never written (SE translucent pass)
++        info.pipelineState = RG_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
++
++        RgBool32 blendEnable = RG_FALSE;
++        RgGeometryMaterialBlendType b = part.blendings[i];
++        if (b == RG_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE)
++        {
++          b = RG_GEOMETRY_MATERIAL_BLEND_TYPE_ALPHA;
++        }
++        GetBlendingFromMaterialBlending(b, &blendEnable, &info.blendFuncSrc, &info.blendFuncDst);
++        if (blendEnable)
++        {
++          info.pipelineState |= RG_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
++        }
++
++        RgResult r = rgUploadRasterizedGeometry(instance, &info, nullptr, nullptr);
++        RG_CHECKERROR(r);
++      }
++    }
++  }
++
++  rasterizedPending.clear();
++}
++
+ void SSRT::SceneBrushes::ResetOnGameStop()
+ {
+   bRefreshMovableStates = true;
+diff --git a/SamTFE/Sources/Engine/Raytracing/SceneBrushes.h b/SamTFE/Sources/Engine/Raytracing/SceneBrushes.h
+index e6a935e8ef163cf0671c4572b90a6846930644db..448a882cfb328235bfe0662c43dd6c6cb24d85da 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SceneBrushes.h
++++ b/SamTFE/Sources/Engine/Raytracing/SceneBrushes.h
+@@ -44,6 +44,8 @@ public:
+ 
+   // Called each frame
+   void Update(CEntity *pBrushEntity, Scene *pScene);
++  // FXT: upload the rasterized translucent parts of the brushes updated this frame
++  void UploadRasterizedTranslucent();
+ 
+   void ResetOnGameStop();
+ 
+@@ -66,6 +68,20 @@ private:
+     uint32_t vertexCount;
+   };
+ 
++  // FXT: a rasterized (non-sky) translucent brush part; RTGL1 rasterized geometry is per frame
++  struct RasterizedPart
++  {
++    bool isMovable = false;
++    RgTransform transform = {};
++    std::vector<GFXVertex>   vertices;
++    std::vector<GFXTexCoord> texCoords[3];
++    std::vector<INDEX>       indices;
++    CTextureObject           *textureObjects[3] = {};
++    CTextureData             *textures[3] = {};
++    Vector<FLOAT, 4>         colors[3];
++    RgGeometryMaterialBlendType blendings[3] = {};
++  };
++
+   struct MovableState
+   {
+     bool isHidden = false;
+@@ -86,6 +102,10 @@ private:
+   std::map<ULONG, MovableState>           entityToMovableBrushPlacement;
+   bool                                    bRefreshMovableStates;
+ 
++  // FXT: rasterized translucent parts per brush entity, and the entities to draw this frame
++  std::map<ULONG, std::vector<RasterizedPart>> entityToRasterizedParts;
++  std::map<ULONG, CEntity *>              rasterizedPending;
++
+   // SSTRE: RTGL1 silently drops static geometry beyond its fixed capacity
+   // (rgUploadGeometry still returns RG_SUCCESS), so the budget is tracked here
+   uint32_t                                staticGeometryCount;
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp b/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp
+index 369781e5691dea86d31623d9942d011f6a2612ec..3522c46b336010c39bbdad23042bd3b8951682b3 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp
+@@ -78,11 +78,165 @@ struct RT_TextureLayerBlending
+   COLOR layerColor[MAX_BRUSH_TEXTURE_COUNT];
+ };
+ 
++// FXT (M0.1, POC-80): diagnostic census of non-opaque brush polygons.
++// srt_iEffectCensus = 1 prints aggregates (flags, per-layer blend, texture properties, RT class)
++// once per scene upload; = 2 additionally prints one local line per key with a texture file name.
++#include <map>
++#include <string>
+ 
+-static bool RT_ShouldBeRasterized(uint32_t bpofFlags)
++struct RT_CensusValue
+ {
+-  // check comments in RT_GetPassThroughType
+-  return false; // bpofFlags & BPOF_TRANSLUCENT;
++  uint32_t count = 0;
++  double size = 0;
++  std::string example;
++};
++static std::map<std::string, RT_CensusValue> RT_BrushCensus;
++static bool RT_bBrushCensusActive = false;
++
++void RT_BrushCensusBegin()
++{
++  RT_BrushCensus.clear();
++  RT_bBrushCensusActive = _srtGlobals.srt_iEffectCensus > 0;
++}
++
++static const char *RT_CensusBlendName(UBYTE b)
++{
++  switch (b & STXF_BLEND_MASK)
++  {
++    case STXF_BLEND_OPAQUE: return "OPAQUE";
++    case STXF_BLEND_ALPHA:  return "ALPHA";
++    case STXF_BLEND_ADD:    return "ADD";
++    case STXF_BLEND_SHADE:  return "SHADE";
++    default:                return "?";
++  }
++}
++
++static bool RT_IsTranslucentRasterized(uint32_t bpofFlags, const UBYTE *layerBlend, const COLOR *layerColor, CBrushPolygonTexture *const *textures);
++
++static void RT_CensusRecordPolygon(CBrushPolygon &polygon, const RT_TextureLayerBlending &bl, uint32_t rtFlags, float fOpacity)
++{
++  if (!RT_bBrushCensusActive)
++  {
++    return;
++  }
++
++  const ULONG f = polygon.bpo_ulFlags;
++  const bool l0NonOpaque = polygon.bpo_abptTextures[0].bpt_toTexture.GetData() != nullptr &&
++                           (bl.layerBlendingType[0] & STXF_BLEND_MASK) != STXF_BLEND_OPAQUE;
++
++  if (!(f & (BPOF_TRANSLUCENT | BPOF_TRANSPARENT | BPOF_PORTAL)) && !l0NonOpaque && fOpacity >= 1)
++  {
++    return;
++  }
++
++  char buf[512];
++  int n = _snprintf(buf, sizeof(buf), "flags[%s%s%s%s%s%s%s] opacity<1:%d",
++    (f & BPOF_PORTAL) ? "PORTAL " : "",
++    (f & BPOF_TRANSLUCENT) ? "TRANSLUCENT " : "",
++    (f & BPOF_TRANSPARENT) ? "TRANSPARENT " : "",
++    (f & BPOF_FULLBRIGHT) ? "FULLBRIGHT " : "",
++    (f & BPOF_DOESNOTCASTSHADOW) ? "NOCASTSHADOW " : "",
++    (f & BPOF_PASSABLE) ? "PASSABLE " : "",
++    (f & BPOF_DETAILPOLYGON) ? "DETAIL " : "",
++    fOpacity < 1 ? 1 : 0);
++
++  std::string example;
++  for (INDEX i = 0; i < MAX_BRUSH_TEXTURE_COUNT; i++)
++  {
++    CTextureObject &to = polygon.bpo_abptTextures[i].bpt_toTexture;
++    CTextureData *td = (CTextureData *)to.GetData();
++    if (td == nullptr)
++    {
++      continue;
++    }
++    const UBYTE layerAlpha = (UBYTE)(bl.layerColor[i] & CT_AMASK);
++    n += _snprintf(buf + n, sizeof(buf) - n, " L%d[%s a=%s tex:%s%s%s%s]",
++      (int)i, RT_CensusBlendName(bl.layerBlendingType[i]),
++      layerAlpha == 255 ? "1" : (layerAlpha == 0 ? "0" : "part"),
++      (td->td_ulFlags & TEX_ALPHACHANNEL) ? "alpha " : "rgb ",
++      (td->td_ulFlags & TEX_TRANSPARENT) ? "1bit " : "",
++      td->td_ptegEffect != nullptr ? "effect " : "",
++      td->td_ctFrames > 1 ? "anim" : "");
++    if (i == 0)
++    {
++      example = (const char *)td->GetName();
++    }
++  }
++
++  CBrushPolygonTexture *ptex[MAX_BRUSH_TEXTURE_COUNT] = { &polygon.bpo_abptTextures[0], &polygon.bpo_abptTextures[1], &polygon.bpo_abptTextures[2] };
++  const char *rtClass =
++    (rtFlags & BPOF_TRANSPARENT) ? "ALPHA_TESTED" :
++    RT_IsTranslucentRasterized(rtFlags, bl.layerBlendingType, bl.layerColor, ptex) ? "RASTER_BLENDED(translucent)" :
++    (rtFlags & BPOF_TRANSLUCENT) ? "ALPHA_TESTED(translucent)" : "OPAQUE";
++  _snprintf(buf + n, sizeof(buf) - n, " -> rt:%s", rtClass);
++  buf[sizeof(buf) - 1] = 0;
++
++  RT_CensusValue &v = RT_BrushCensus[buf];
++  v.count++;
++  v.size += polygon.bpo_boxBoundingBox.Size().Length();
++  if (v.example.empty())
++  {
++    v.example = example;
++  }
++}
++
++void RT_BrushCensusPrint()
++{
++  RT_bBrushCensusActive = false;
++  if (_srtGlobals.srt_iEffectCensus <= 0)
++  {
++    RT_BrushCensus.clear();
++    return;
++  }
++  CPrintF("FXT-CENSUS brushes: %d keys (srt_iTranslucentBrushMode=%d)\n", (int)RT_BrushCensus.size(), (int)_srtGlobals.srt_iTranslucentBrushMode);
++  for (const auto &kv : RT_BrushCensus)
++  {
++    CPrintF("FXT-CENSUS polys=%u sumdiag=%.0f %s\n", kv.second.count, kv.second.size, kv.first.c_str());
++    if (_srtGlobals.srt_iEffectCensus >= 2)
++    {
++      CPrintF("FXT-CENSUS-LOCAL   e.g. %s\n", kv.second.example.c_str());
++    }
++  }
++  RT_BrushCensus.clear();
++}
++
++
++
++// FXT (M0.1, POC-80/81): semantic class of a translucent portal polygon from its SE blend state.
++// Serious-Engine-RT ray traces every translucent portal as an alpha-tested surface (see
++// RT_GetPassThroughType); RTGL1's albedo combiner then makes a first layer with ADD blending pure white
++// (dst starts at 1) and the alpha test keeps every texel with (avg(rgb)*a + a) >= 0.5, so additive light
++// volumes become opaque, lit, shadow-casting white boxes. Cut-out textures (alpha channel, full layer
++// alpha) keep the alpha-tested ray-traced path, which matches SE's look for lattices and foliage.
++static bool RT_IsTranslucentRasterized(uint32_t bpofFlags, const UBYTE *layerBlend, const COLOR *layerColor, CBrushPolygonTexture *const *textures)
++{
++  if (_srtGlobals.srt_iTranslucentBrushMode <= 0 || !(bpofFlags & BPOF_TRANSLUCENT) || (bpofFlags & BPOF_TRANSPARENT))
++  {
++    return false;
++  }
++  if (textures[0] == nullptr)
++  {
++    return false;
++  }
++  CTextureData *td = (CTextureData *)textures[0]->bpt_toTexture.GetData();
++  if (td == nullptr)
++  {
++    return false;
++  }
++  switch (layerBlend[0] & STXF_BLEND_MASK)
++  {
++    case STXF_BLEND_ADD:
++    case STXF_BLEND_SHADE:
++      return true;
++    case STXF_BLEND_ALPHA:
++    {
++      const UBYTE a = (UBYTE)(layerColor[0] & CT_AMASK);
++      const bool cutout = (td->td_ulFlags & TEX_ALPHACHANNEL) && a == 255;
++      return !cutout;
++    }
++    default:
++      return false;
++  }
+ }
+ 
+ 
+@@ -192,7 +346,8 @@ static void RT_FlushBrushInfo(CEntity *penBrush, uint32_t brushPartIndex, const
+   bool isRasterizedSky = isSky;
+ 
+   bool isRasterized =
+-    (!f.isWater && RT_ShouldBeRasterized(f.polygonFlags)) ||
++    (!f.isWater && !f.isMirror && !f.isWarpPortal &&
++     RT_IsTranslucentRasterized(f.polygonFlags, f.blending.layerBlendingType, f.blending.layerColor, f.textures)) ||
+     isRasterizedSky;
+ 
+   if (f.isMirror)
+@@ -275,10 +430,19 @@ static void RT_FlushBrushInfo(CEntity *penBrush, uint32_t brushPartIndex, const
+     // layer blending
+     auto blendType = RT_GetMaterialBlendType(f.blending.layerBlendingType[iSrcIndex]);
+ 
++    // FXT (M0.1): RTGL1's albedo combiner starts from white, so an ADD first layer of ray-traced
++    // geometry becomes white albedo; the texture itself is the base colour of such a surface
++    if (_srtGlobals.srt_iTranslucentBrushMode > 0 && !isRasterized && iDstIndex == 0 &&
++        blendType == RG_GEOMETRY_MATERIAL_BLEND_TYPE_ADD)
++    {
++      blendType = RG_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
++    }
++
+     // layer color
+     GFXColor gcolor = GFXColor(f.blending.layerColor[iSrcIndex]);
+     Vector<FLOAT, 4> fcolor = { (float)gcolor.ub.r, (float)gcolor.ub.g , (float)gcolor.ub.b, (float)gcolor.ub.a };
+     fcolor /= 255.0f;
++    brushInfo.rasterLayerColors[iDstIndex] = fcolor;
+ 
+   #ifdef IGNORE_BRUSH_COLOR
+     fcolor(1) = 1.0f;
+@@ -744,12 +908,14 @@ static void RT_CollectSectorPolygons(CBrushSector &bscSector, CEntity *penBrush,
+         COLOR colorLayer = layerTexture.s.bpt_colColor;
+ 
+         const float fOpacity = brush->br_penEntity->GetOpacity();
++        // FXT: a local copy, as in CRenderer::MakeScreenPolygon; the reference used before changed the
++        // world's shared texture blending table for every polygon using this blending
++        UBYTE layerBlending = tb.tb_ubBlendingType;
+ 
+         // process transparency color
+         if (fOpacity < 1)
+         {
+           const SLONG slOpacity = NormFloatToByte(fOpacity);
+-          UBYTE &layerBlending = tb.tb_ubBlendingType;
+ 
+           // if texture is opaque
+           if ((layerBlending & STXF_BLEND_MASK) == 0)
+@@ -773,7 +939,7 @@ static void RT_CollectSectorPolygons(CBrushSector &bscSector, CEntity *penBrush,
+ 
+         colorLayer = MulColors(colorLayer, tb.tb_colMultiply);
+ 
+-        curBlending.layerBlendingType[i] = tb.tb_ubBlendingType;
++        curBlending.layerBlendingType[i] = layerBlending;
+         curBlending.layerColor[i] = colorLayer;
+       }
+     }
+@@ -786,6 +952,8 @@ static void RT_CollectSectorPolygons(CBrushSector &bscSector, CEntity *penBrush,
+   #pragma endregion
+ 
+ 
++    RT_CensusRecordPolygon(polygon, curBlending, polygonFlags, brush->br_penEntity->GetOpacity());
++
+     RT_PolygonBatchEntry e = {};
+     e.polygon = &polygon;
+     for (uint32_t i = 0; i < MAX_BRUSH_TEXTURE_COUNT; i++)
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+index 9897b5f78c2dd8b653955dd42e22792ff82a12d4..28ad01dfc6266bca8781960eed5b95b41af1ae58 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -90,6 +90,47 @@ static bool RT_ShouldBeRasterized(SurfaceTranslucencyType stt, bool forceAlphaTe
+ }
+ 
+ 
++
++
++// FXT (M0.1, POC-80): diagnostic census of model surface classes in RT (srt_iEffectCensus).
++// Each distinct key is printed once; = 2 also prints a local line with a texture file name.
++#include <Engine/Base/Timer.h>
++#include <set>
++#include <string>
++static std::set<std::string> RT_ModelCensusSeen;
++
++static void RT_ModelCensusRecord(int stt, bool forceTranslucency, bool isFullBright, CTextureData *td, const SSRT::CModelGeometry &mi)
++{
++  if (_srtGlobals.srt_iEffectCensus <= 0 || mi.isSky)
++  {
++    return;
++  }
++  static const char *sttNames[] = { "OPAQUE", "TRANSLUCENT", "ALPHAGOURAUD", "ADD", "TRANSPARENT", "MULTIPLY" };
++  char buf[384];
++  _snprintf(buf, sizeof(buf), "stt=%s forceTransl=%d fullbright=%d tex:%s -> rt:%s pass=%d blend=%d(%d,%d) emissive=%d",
++    (stt >= 0 && stt <= 5) ? sttNames[stt] : "?", forceTranslucency ? 1 : 0, isFullBright ? 1 : 0,
++    td == nullptr ? "none" : ((td->td_ulFlags & TEX_ALPHACHANNEL) ? "alpha" : "rgb"),
++    mi.isRasterized ? "RASTER" : "TRACED", (int)mi.passThroughType,
++    mi.blendEnable ? 1 : 0, (int)mi.blendSrc, (int)mi.blendDst, mi.isEmissive ? 1 : 0);
++  buf[sizeof(buf) - 1] = 0;
++  std::string key = buf;
++  if (_srtGlobals.srt_iEffectCensus >= 2 && td != nullptr)
++  {
++    key += " | ";
++    key += (const char *)td->GetName();
++  }
++  if (RT_ModelCensusSeen.insert(key).second)
++  {
++    CPrintF("FXT-CENSUS model %s\n", buf);
++    if (_srtGlobals.srt_iEffectCensus >= 2 && td != nullptr)
++    {
++      CPrintF("FXT-CENSUS-LOCAL   e.g. %s t=%.1f pos=(%.0f %.0f %.0f) col=(%.2f %.2f %.2f %.2f)\n", (const char *)td->GetName(),
++        _pTimer->CurrentTick(), mi.absPosition(1), mi.absPosition(2), mi.absPosition(3),
++        mi.color(1), mi.color(2), mi.color(3), mi.color(4));
++    }
++  }
++}
++
+ static void RT_SetBlend(bool &blendEnable, RgBlendFactor &blendSrc, RgBlendFactor &blendDst, SurfaceTranslucencyType stt, bool forceTranslucency = false)
+ {
+   if (stt == STT_TRANSLUCENT || (forceTranslucency && ((stt == STT_OPAQUE) || (stt == STT_TRANSPARENT))))
+@@ -455,7 +496,10 @@ static void FlushModelInfo(ULONG entityID,
+   modelInfo.isRasterized = RT_ShouldBeRasterized(stt, forceAlphaTestOriginally) || isRasterizedSky;
+ 
+   // if alpha test forced by the texture
+-  if (modelInfo.passThroughType != RG_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED || modelInfo.isRasterized)
++  // (FXT M0.1: not for additive/multiplicative surfaces when srt_iAdditiveEffectMode > 0)
++  const bool isAdditiveSurface = stt == STT_ADD || stt == STT_MULTIPLY;
++  if ((modelInfo.passThroughType != RG_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED || modelInfo.isRasterized) &&
++      !(_srtGlobals.srt_iAdditiveEffectMode > 0 && isAdditiveSurface && !isRasterizedSky))
+   {
+     if (pScene->GetCustomInfo()->IsAlphaTestForced(to))
+     {
+@@ -575,6 +619,8 @@ static void FlushModelInfo(ULONG entityID,
+   }
+ 
+ 
++  RT_ModelCensusRecord((int)stt, forceTranslucency, isFullBright, td, modelInfo);
++
+   // ignore rasterized parts of first person viewer
+   bool isRasterizedFirstPerson = modelInfo.visibilityType == RG_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON_VIEWER && modelInfo.isRasterized;
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTProcessing.h b/SamTSE/Sources/Engine/Raytracing/RTProcessing.h
+index ee09d385fb6a94566815007552a04bfbd33e2e01..913d497d0c934e154aa1e740ffd02391f54d1d0b 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTProcessing.h
++++ b/SamTSE/Sources/Engine/Raytracing/RTProcessing.h
+@@ -33,6 +33,8 @@ void RT_CheckWarpPortalsAndMirrors(CEntity *penBrush, SSRT::Scene *pScene);
+ void RT_UpdateBrushTexCoords(CEntity *penBrush, SSRT::Scene *pScene);
+ void RT_BrushProcessingClear();
+ void RT_PrintBrushPolygonInfo(SSRT::Scene *pScene);
++void RT_BrushCensusBegin();
++void RT_BrushCensusPrint();
+ 
+ void RT_AddModelEntity(CEntity *penModel, SSRT::Scene *pScene);
+ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId, FLOAT fovH, FLOAT nearClip, SSRT::Scene *pScene);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index dded9e6fac5503fbbe1bd4a3afe5322f362a5a96..e057681ccdcacbaf188db4d24afa9206604e1c00 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -64,6 +64,9 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("           user INDEX srt_bShowMotionVectors;", &_srtGlobals.srt_bShowMotionVectors);
+   _pShell->DeclareSymbol("           user INDEX srt_bReloadShaders;", &_srtGlobals.srt_bReloadShaders);
+   _pShell->DeclareSymbol("           user INDEX srt_bPrintBrushPolygonInfo;", &_srtGlobals.srt_bPrintBrushPolygonInfo);
++  _pShell->DeclareSymbol("           user INDEX srt_iEffectCensus;", &_srtGlobals.srt_iEffectCensus);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentBrushMode;", &_srtGlobals.srt_iTranslucentBrushMode);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iAdditiveEffectMode;", &_srtGlobals.srt_iAdditiveEffectMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTexturesOriginalSRGB;", &_srtGlobals.srt_bTexturesOriginalSRGB);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreDynamicTexCoords;", &_srtGlobals.srt_bIgnoreDynamicTexCoords);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreWaterEffectTextureUpdates;", &_srtGlobals.srt_bIgnoreWaterEffectTextureUpdates);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index df2d1e8ae58d4d6687cd305a9931fae15088e6bf..2d3147a23f1685208e8ab25f42bd62965eef1f21 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -35,6 +35,17 @@ struct SSRTGlobals
+ 
+   INDEX srt_bReloadShaders = 0;
+   INDEX srt_bPrintBrushPolygonInfo = 0;
++  INDEX srt_iEffectCensus = 0;
++  // FXT (M0.1): 0 = Serious-Engine-RT behaviour (translucent portal polygons are ray traced as
++  // alpha-tested, lit, shadow-casting surfaces); 1 = translate by SE blend semantics: translucent
++  // portal polygons whose first layer blends ADD or SHADE, or ALPHA without a texture alpha channel
++  // or with partial layer alpha, are rasterized with their SE blend function, depth-tested against
++  // the ray-traced depth, not written to depth and not part of the ray-traced scene.
++  INDEX srt_iTranslucentBrushMode = 1;
++  // FXT (M0.1): 0 = Serious-Engine-RT behaviour (per-texture alpha-test lists also apply to additive
++  // particles and models); 1 = additive/multiplicative effects (particles PBT_ADD/PBT_ADDALPHA,
++  // model surfaces STT_ADD/STT_MULTIPLY) are always rasterized with their blend function.
++  INDEX srt_iAdditiveEffectMode = 1;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+   // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h b/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
+index 8b1834c1ed54a93387a949efd9d0f1c23cc9821c..ab8f646c3a3efa8b333d8228b6d9a2874f7446c9 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
+@@ -106,6 +106,8 @@ struct CBrushGeometry : public CAbstractGeometry
+   // one color per material
+   Vector<FLOAT, 4>              layerColors[3];
+   RgGeometryMaterialBlendType   layerBlendings[3];
++  // FXT: unmodified SE layer colours (RGBA) for rasterized translucent parts
++  Vector<FLOAT, 4>              rasterLayerColors[3];
+ 
+   bool                isMovable = false;
+   CTextureObject      *textureObjects[3];
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.cpp b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+index 50c71a5843a509da1811d15e5224073569daa0b5..2116147ef4ccb992123b418247b1cc1ae97051b3 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+@@ -496,6 +496,8 @@ void SSRT::Scene::ProcessBrushes()
+   // but movable brushes have dynamic transformation 
+   // and they'll be updated on a frame start
+ 
++  RT_BrushCensusBegin();
++
+   FOREACHINDYNAMICCONTAINER(pWorld->wo_cenEntities, CEntity, iten)
+   {
+     // if it is any brush
+@@ -507,6 +509,7 @@ void SSRT::Scene::ProcessBrushes()
+   }
+ 
+   RT_BrushProcessingClear();
++  RT_BrushCensusPrint();
+ 
+   // submit
+   r = rgSubmitStaticGeometries(instance);
+@@ -559,6 +562,8 @@ void SSRT::Scene::ProcessDynamicGeometry()
+   RT_AddModelEntitiesAroundViewer(this);
+   RT_AddPotentialLightSources(this);
+ 
++  pSceneBrushes->UploadRasterizedTranslucent();
++
+   RT_PrintBrushPolygonInfo(this);
+ }
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/SceneBrushes.cpp b/SamTSE/Sources/Engine/Raytracing/SceneBrushes.cpp
+index 09300515519c047f9cd18ea3a523440e561d383f..29d7a4b4934a4a22e8c17697f985d80e8e376d0a 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SceneBrushes.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SceneBrushes.cpp
+@@ -165,6 +165,31 @@ void SSRT::SceneBrushes::RegisterBrush(const CBrushGeometry &brush)
+       return;
+     }
+   }
++  else if (!brush.isSky)
++  {
++    // FXT: rasterized translucent part; keep a copy, it is uploaded every frame it is visible
++    RasterizedPart part;
++    part.isMovable = brush.isMovable;
++    Utils::CopyTransform(part.transform, brush);
++    const GFXVertex *v = (const GFXVertex *)brush.vertices;
++    part.vertices.assign(v, v + brush.vertexCount);
++    const INDEX *ind = (const INDEX *)brush.indices;
++    part.indices.assign(ind, ind + brush.indexCount);
++    for (uint32_t i = 0; i < 3; i++)
++    {
++      part.textureObjects[i] = brush.textureObjects[i];
++      part.textures[i] = brush.textures[i];
++      part.colors[i] = brush.rasterLayerColors[i];
++      part.blendings[i] = brush.layerBlendings[i];
++      if (brush.textures[i] != nullptr && brush.texCoordLayers[i] != nullptr)
++      {
++        const GFXTexCoord *t = (const GFXTexCoord *)brush.texCoordLayers[i];
++        part.texCoords[i].assign(t, t + brush.vertexCount);
++      }
++    }
++    entityToRasterizedParts[brush.entityID].push_back(std::move(part));
++    return;
++  }
+   else
+   {
+     // for now, no other brushes except background should be drawn with rasterization;
+@@ -440,6 +465,13 @@ void SSRT::SceneBrushes::Update(CEntity *pBrushEntity, Scene *pScene)
+ 
+   ULONG entityId = pBrushEntity->en_ulID;
+ 
++  // FXT: mark rasterized translucent parts for this frame (Update may run once per visible sector)
++  if (!entityToRasterizedParts.empty() && !(pBrushEntity->en_ulFlags & ENF_HIDDEN) &&
++      entityToRasterizedParts.find(entityId) != entityToRasterizedParts.end())
++  {
++    rasterizedPending[entityId] = pBrushEntity;
++  }
++
+ 
+   {
+     // if it's rasterized
+@@ -489,6 +521,78 @@ void SSRT::SceneBrushes::Update(CEntity *pBrushEntity, Scene *pScene)
+   bRefreshMovableStates = false;
+ }
+ 
++void SSRT::SceneBrushes::UploadRasterizedTranslucent()
++{
++  for (const auto &pending : rasterizedPending)
++  {
++    const auto it = entityToRasterizedParts.find(pending.first);
++    if (it == entityToRasterizedParts.end())
++    {
++      continue;
++    }
++
++    for (const RasterizedPart &part : it->second)
++    {
++      RgRasterizedGeometryVertexArrays vertInfo = {};
++      vertInfo.pVertexData = part.vertices.data();
++      vertInfo.pColorData = nullptr;
++      vertInfo.vertexStride = sizeof(GFXVertex);
++      vertInfo.texCoordStride = sizeof(GFXTexCoord);
++      vertInfo.colorStride = sizeof(GFXColor);
++
++      RgRasterizedGeometryUploadInfo info = {};
++      info.renderType = RG_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
++      info.vertexCount = (uint32_t)part.vertices.size();
++      info.pArrays = &vertInfo;
++      info.indexCount = (uint32_t)part.indices.size();
++      info.pIndexData = part.indices.data();
++
++      if (part.isMovable)
++      {
++        Utils::CopyTransform(info.transform, pending.second->GetLerpedPlacement());
++      }
++      else
++      {
++        info.transform = part.transform;
++      }
++
++      // each layer separately with its SE blend function, like the SE translucent pass
++      for (uint32_t i = 0; i < 3; i++)
++      {
++        if (part.textures[i] == nullptr || part.texCoords[i].empty())
++        {
++          continue;
++        }
++
++        vertInfo.pTexCoordData = part.texCoords[i].data();
++        info.color = { part.colors[i](1), part.colors[i](2), part.colors[i](3), part.colors[i](4) };
++        const INDEX frame = part.textureObjects[i] != nullptr ? part.textureObjects[i]->GetFrame() : 0;
++        info.material = pTextureUploader->GetMaterial(part.textures[i], frame);
++
++        // depth-tested against the ray-traced depth, never written (SE translucent pass)
++        info.pipelineState = RG_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
++
++        RgBool32 blendEnable = RG_FALSE;
++        RgGeometryMaterialBlendType b = part.blendings[i];
++        if (b == RG_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE)
++        {
++          b = RG_GEOMETRY_MATERIAL_BLEND_TYPE_ALPHA;
++        }
++        GetBlendingFromMaterialBlending(b, &blendEnable, &info.blendFuncSrc, &info.blendFuncDst);
++        if (blendEnable)
++        {
++          info.pipelineState |= RG_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
++        }
++
++        RgResult r = rgUploadRasterizedGeometry(instance, &info, nullptr, nullptr);
++        RG_CHECKERROR(r);
++      }
++    }
++  }
++
++  rasterizedPending.clear();
++}
++
+ void SSRT::SceneBrushes::ResetOnGameStop()
+ {
+   bRefreshMovableStates = true;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SceneBrushes.h b/SamTSE/Sources/Engine/Raytracing/SceneBrushes.h
+index e6a935e8ef163cf0671c4572b90a6846930644db..448a882cfb328235bfe0662c43dd6c6cb24d85da 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SceneBrushes.h
++++ b/SamTSE/Sources/Engine/Raytracing/SceneBrushes.h
+@@ -44,6 +44,8 @@ public:
+ 
+   // Called each frame
+   void Update(CEntity *pBrushEntity, Scene *pScene);
++  // FXT: upload the rasterized translucent parts of the brushes updated this frame
++  void UploadRasterizedTranslucent();
+ 
+   void ResetOnGameStop();
+ 
+@@ -66,6 +68,20 @@ private:
+     uint32_t vertexCount;
+   };
+ 
++  // FXT: a rasterized (non-sky) translucent brush part; RTGL1 rasterized geometry is per frame
++  struct RasterizedPart
++  {
++    bool isMovable = false;
++    RgTransform transform = {};
++    std::vector<GFXVertex>   vertices;
++    std::vector<GFXTexCoord> texCoords[3];
++    std::vector<INDEX>       indices;
++    CTextureObject           *textureObjects[3] = {};
++    CTextureData             *textures[3] = {};
++    Vector<FLOAT, 4>         colors[3];
++    RgGeometryMaterialBlendType blendings[3] = {};
++  };
++
+   struct MovableState
+   {
+     bool isHidden = false;
+@@ -86,6 +102,10 @@ private:
+   std::map<ULONG, MovableState>           entityToMovableBrushPlacement;
+   bool                                    bRefreshMovableStates;
+ 
++  // FXT: rasterized translucent parts per brush entity, and the entities to draw this frame
++  std::map<ULONG, std::vector<RasterizedPart>> entityToRasterizedParts;
++  std::map<ULONG, CEntity *>              rasterizedPending;
++
+   // SSTRE: RTGL1 silently drops static geometry beyond its fixed capacity
+   // (rgUploadGeometry still returns RG_SUCCESS), so the budget is tracked here
+   uint32_t                                staticGeometryCount;

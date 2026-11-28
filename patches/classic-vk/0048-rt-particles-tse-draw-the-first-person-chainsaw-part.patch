@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 17:46:20 +0100
+Subject: [PATCH] rt(particles,tse): draw the first-person chainsaw particles
+ in RT
+
+CPlayer::RenderHUD draws them in the HUD pass, which cannot submit
+particles to the RT scene (c1537cfd made that a no-op instead of a
+crash). Under GAT_RT, CPlayer::RenderParticles now adds them in the RT
+particle pass when the player is the viewer in first person, with the
+same world positions and the HUD pass mip factor (2.0).
+srt_bParticlesFirstPerson = 0 restores the previous behaviour.
+
+(from m01/fxp 78081e7a)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTSE/Sources/EntitiesMP/Player.es | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/SamTSE/Sources/EntitiesMP/Player.es b/SamTSE/Sources/EntitiesMP/Player.es
+index 00e4f42edb316b0c1e16666c5efb32b27b93e097..608359dfa31d00c2dde924697836a50dd206c6dd 100644
+--- a/SamTSE/Sources/EntitiesMP/Player.es
++++ b/SamTSE/Sources/EntitiesMP/Player.es
+@@ -5521,6 +5521,16 @@ functions:
+ 
+     if (Particle_GetViewer()==this) {
+       Particles_ViewerLocal(this);
++      // SSTRE (POC-84): under ray tracing the HUD pass (RenderHUD) cannot submit particles to the RT scene,
++      // so the first-person chainsaw particles are added here, in the RT particle pass, at the same world positions
++      if (_pGfx->gl_eCurrentAPI == GAT_RT && m_iViewState == PVT_PLAYEREYES
++       && _pShell->GetINDEX("srt_bParticlesFirstPerson")) {
++        // same mip factor as the raster HUD pass
++        const FLOAT fMipFactor = Particle_GetMipFactor();
++        Particle_PrepareEntity(2.0f, FALSE, FALSE, this);
++        RenderChainsawParticles(FALSE);
++        Particle_PrepareEntity(fMipFactor, FALSE, FALSE, this);
++      }
+     }
+     else
+     {

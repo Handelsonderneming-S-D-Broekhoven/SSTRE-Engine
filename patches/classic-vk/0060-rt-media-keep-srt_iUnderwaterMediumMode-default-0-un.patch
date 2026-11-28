@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 21:21:54 +0100
+Subject: [PATCH] rt(media): keep srt_iUnderwaterMediumMode default 0 until
+ underwater extinction is tuned
+
+TSE 1_1 start with mode 1: water medium engages but the scene is near black
+(water extinction density multiplier 5), darker than raster. Not shown better,
+so the default stays at the previous behaviour.
+
+(from m01/fog c5390ebf)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h | 2 +-
+ SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 1b1278a9064c7a20f7564afb27773f8b200a7994..d7767d195d30b5f7ab3fd3a36285d4a7bcd06d51 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -67,7 +67,7 @@ struct SSRTGlobals
+   INDEX srt_bIgnoreWaterEffectTextureUpdates = 0;
+ 
+   INDEX srt_iReflMaxDepth = 2;
+-  INDEX srt_iUnderwaterMediumMode = 1; // 0: water medium only from haze flag; 1: also when camera sector is under water; 2: only under water
++  INDEX srt_iUnderwaterMediumMode = 0; // 0: water medium only from haze flag; 1: also when camera sector is under water; 2: only under water
+   bool  srt_bReflRefrShadows = 0;
+   bool  srt_bReflRefrToIndirect = 0;
+   FLOAT srt_fReflRefrIndexOfRefractionGlass = 1.1f;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 1b1278a9064c7a20f7564afb27773f8b200a7994..d7767d195d30b5f7ab3fd3a36285d4a7bcd06d51 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -67,7 +67,7 @@ struct SSRTGlobals
+   INDEX srt_bIgnoreWaterEffectTextureUpdates = 0;
+ 
+   INDEX srt_iReflMaxDepth = 2;
+-  INDEX srt_iUnderwaterMediumMode = 1; // 0: water medium only from haze flag; 1: also when camera sector is under water; 2: only under water
++  INDEX srt_iUnderwaterMediumMode = 0; // 0: water medium only from haze flag; 1: also when camera sector is under water; 2: only under water
+   bool  srt_bReflRefrShadows = 0;
+   bool  srt_bReflRefrToIndirect = 0;
+   FLOAT srt_fReflRefrIndexOfRefractionGlass = 1.1f;

@@ -1,0 +1,307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 21:06:41 +0100
+Subject: [PATCH] rt(media): water medium from the camera sector content type,
+ independent of haze
+
+The RT layer set the camera medium to water only from the haze flag, so
+disabling haze (preview2 default, to fix darkness beyond ~20 m) also removed
+the underwater look. Add srt_iUnderwaterMediumMode: 0 = previous behaviour,
+1 (default) = water also when the camera sector content type is neither
+breathable nor flyable (the data the game uses for diving), 2 = content type
+only. TFE and TSE identical.
+
+(from m01/fog 04d0c311)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../Engine/Raytracing/RTModelCulling.cpp      | 30 +++++++++++++++++++
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     |  3 +-
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  1 +
+ SamTFE/Sources/Engine/Raytracing/Scene.cpp    | 18 +++++++++++
+ SamTFE/Sources/Engine/Raytracing/Scene.h      |  4 +++
+ .../Engine/Raytracing/RTModelCulling.cpp      | 30 +++++++++++++++++++
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     |  3 +-
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  1 +
+ SamTSE/Sources/Engine/Raytracing/Scene.cpp    | 18 +++++++++++
+ SamTSE/Sources/Engine/Raytracing/Scene.h      |  4 +++
+ 10 files changed, 110 insertions(+), 2 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp b/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp
+index f662df655456cd4abeffaf9291a8ee4a0855deda..a9d3d5c0889843452a2b9a56eafa18f5df7ec298 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp
+@@ -274,6 +274,35 @@ static void RT_AddGivenZoningSector(CBrushSector *pbsc, INDEX iSectorDepth, CEnt
+ }
+ 
+ 
++// SSTRE: the camera is under water if the sector it is in has a content type
++// that is neither breathable nor flyable (same data the game uses for diving)
++static void RT_CheckViewerUnderwater(CBrushSector &bsc, SSRT::Scene *pScene)
++{
++  if (_srtGlobals.srt_iUnderwaterMediumMode == 0)
++  {
++    return;
++  }
++
++  const INDEX iContent = bsc.GetContentType();
++  CEntity *penBrush = bsc.bsc_pbmBrushMip->bm_pbrBrush->br_penEntity;
++  if (iContent == 0 || penBrush == NULL || penBrush->en_pwoWorld == NULL)
++  {
++    return;
++  }
++
++  const CContentType &ct = penBrush->en_pwoWorld->wo_actContentTypes[iContent];
++  if (ct.ct_ulFlags & (CTF_BREATHABLE_LUNGS | CTF_FLYABLE))
++  {
++    return;
++  }
++
++  if (bsc.bsc_bspBSPTree.TestSphere(FLOATtoDOUBLE(pScene->GetCameraPosition()), 0.01) >= 0)
++  {
++    pScene->SetCameraIsUnderwater();
++  }
++}
++
++
+ // RT: from RenCache.cpp::void CRenderer::SetupFogAndHaze(void)
+ static void RT_CheckViewerInHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+ {
+@@ -346,6 +375,7 @@ static void RT_AddZoningSectorsAroundEntity(CEntity *pen, SSRT::Scene *pScene)
+ 
+         // RT: while iterating for sectors viewer is in, check if it's in haze
+         RT_CheckViewerInHaze(*pbsc, pScene);
++        RT_CheckViewerUnderwater(*pbsc, pScene);
+       }
+     ENDFOR
+   }
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index de8850d98e0ae0139c50249960f1774f4050a54b..1afa334a018668eabee8ff12bbca2a2b7b3015ee 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -75,6 +75,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreWaterEffectTextureUpdates;", &_srtGlobals.srt_bIgnoreWaterEffectTextureUpdates);
+ 
+   _pShell->DeclareSymbol("persistent user INDEX srt_iReflMaxDepth;", &_srtGlobals.srt_iReflMaxDepth);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iUnderwaterMediumMode;", &_srtGlobals.srt_iUnderwaterMediumMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bReflRefrShadows;", &_srtGlobals.srt_bReflRefrShadows);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bReflRefrToIndirect;", &_srtGlobals.srt_bReflRefrToIndirect);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fReflRefrIndexOfRefractionGlass;", &_srtGlobals.srt_fReflRefrIndexOfRefractionGlass);
+@@ -692,7 +693,7 @@ void SSRT::SSRTMain::EndFrame()
+ 
+   RgDrawFrameReflectRefractParams rflParams = {};
+   rflParams.maxReflectRefractDepth = _srtGlobals.srt_iReflMaxDepth;
+-  rflParams.typeOfMediaAroundCamera = (currentScene != nullptr && currentScene->IsCameraInHaze()) ? RG_MEDIA_TYPE_WATER : RG_MEDIA_TYPE_VACUUM;
++  rflParams.typeOfMediaAroundCamera = (currentScene != nullptr && currentScene->IsCameraInWaterMedium(_srtGlobals.srt_iUnderwaterMediumMode)) ? RG_MEDIA_TYPE_WATER : RG_MEDIA_TYPE_VACUUM;
+   rflParams.reflectRefractCastShadows = _srtGlobals.srt_bReflRefrShadows;
+   rflParams.reflectRefractToIndirect = _srtGlobals.srt_bReflRefrToIndirect;
+   rflParams.indexOfRefractionGlass = _srtGlobals.srt_fReflRefrIndexOfRefractionGlass;
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 00d457b1f4be477c98a31012aa3da3735ac0b4fd..1b1278a9064c7a20f7564afb27773f8b200a7994 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -67,6 +67,7 @@ struct SSRTGlobals
+   INDEX srt_bIgnoreWaterEffectTextureUpdates = 0;
+ 
+   INDEX srt_iReflMaxDepth = 2;
++  INDEX srt_iUnderwaterMediumMode = 1; // 0: water medium only from haze flag; 1: also when camera sector is under water; 2: only under water
+   bool  srt_bReflRefrShadows = 0;
+   bool  srt_bReflRefrToIndirect = 0;
+   FLOAT srt_fReflRefrIndexOfRefractionGlass = 1.1f;
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.cpp b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+index 689fc90e91f7faa98eba99dd1e6c354eef335715..5899cb8229bf240be7734aa65d3ebb2483104c15 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+@@ -88,6 +88,7 @@ void SSRT::Scene::Update(const CWorldRenderingInfo &info)
+   this->prSEProjectionBackground = info.prProjectionBackground;
+ 
+   isCameraInHaze = false;
++  isCameraUnderwater = false;
+ 
+   // clear previous data
+   sphLights.clear();
+@@ -477,6 +478,23 @@ void SSRT::Scene::AddWarpPortal(CEntity *penBrush, INDEX iMirrorType)
+   warpPortals.insert(st);
+ }
+ 
++void SSRT::Scene::SetCameraIsUnderwater()
++{
++  isCameraUnderwater = true;
++}
++
++bool SSRT::Scene::IsCameraInWaterMedium(INDEX iMode) const
++{
++  // SSTRE: the water medium used to come only from the haze flag (mode 0);
++  // now it can also come from the content type of the sector the camera is in
++  switch (iMode)
++  {
++    case 0:  return IsCameraInHaze();
++    case 2:  return isCameraUnderwater;
++    default: return isCameraUnderwater || IsCameraInHaze();
++  }
++}
++
+ void SSRT::Scene::SetCameraIsInHaze()
+ {
+   isCameraInHaze = true;
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.h b/SamTFE/Sources/Engine/Raytracing/Scene.h
+index 7968fed26cf707bc12f6212b6f7a5d507e5bef28..d072dada6e047f1a9ee938e1f43a1b6270c41a92 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.h
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.h
+@@ -73,6 +73,9 @@ public:
+   void GetNearestToCameraPortalInfo(FLOAT3D &vRefPortalInputPos, FLOAT3D &vRefPortalOutputPos, FLOATmatrix3D &mRefPortalRelativeRotation) const;
+   bool HasBrushWarpPortal(CEntity *penBrush) const;
+   bool IsCameraInHaze() const;
++  void SetCameraIsUnderwater();
++  // mode: srt_iUnderwaterMediumMode
++  bool IsCameraInWaterMedium(INDEX iMode) const;
+   static bool IsBrushMovable(CEntity *penBrush);
+ 
+   const CustomInfo *GetCustomInfo() const;
+@@ -134,6 +137,7 @@ private:
+   CAnyProjection3D  prSEProjectionBackground;
+ 
+   bool              isCameraInHaze;
++  bool              isCameraUnderwater;
+ 
+   // Scene light sources, cleaned up by the end of a frame
+   std::vector<CSphereLight>         sphLights;
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp b/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp
+index f662df655456cd4abeffaf9291a8ee4a0855deda..a9d3d5c0889843452a2b9a56eafa18f5df7ec298 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp
+@@ -274,6 +274,35 @@ static void RT_AddGivenZoningSector(CBrushSector *pbsc, INDEX iSectorDepth, CEnt
+ }
+ 
+ 
++// SSTRE: the camera is under water if the sector it is in has a content type
++// that is neither breathable nor flyable (same data the game uses for diving)
++static void RT_CheckViewerUnderwater(CBrushSector &bsc, SSRT::Scene *pScene)
++{
++  if (_srtGlobals.srt_iUnderwaterMediumMode == 0)
++  {
++    return;
++  }
++
++  const INDEX iContent = bsc.GetContentType();
++  CEntity *penBrush = bsc.bsc_pbmBrushMip->bm_pbrBrush->br_penEntity;
++  if (iContent == 0 || penBrush == NULL || penBrush->en_pwoWorld == NULL)
++  {
++    return;
++  }
++
++  const CContentType &ct = penBrush->en_pwoWorld->wo_actContentTypes[iContent];
++  if (ct.ct_ulFlags & (CTF_BREATHABLE_LUNGS | CTF_FLYABLE))
++  {
++    return;
++  }
++
++  if (bsc.bsc_bspBSPTree.TestSphere(FLOATtoDOUBLE(pScene->GetCameraPosition()), 0.01) >= 0)
++  {
++    pScene->SetCameraIsUnderwater();
++  }
++}
++
++
+ // RT: from RenCache.cpp::void CRenderer::SetupFogAndHaze(void)
+ static void RT_CheckViewerInHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+ {
+@@ -346,6 +375,7 @@ static void RT_AddZoningSectorsAroundEntity(CEntity *pen, SSRT::Scene *pScene)
+ 
+         // RT: while iterating for sectors viewer is in, check if it's in haze
+         RT_CheckViewerInHaze(*pbsc, pScene);
++        RT_CheckViewerUnderwater(*pbsc, pScene);
+       }
+     ENDFOR
+   }
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index de8850d98e0ae0139c50249960f1774f4050a54b..1afa334a018668eabee8ff12bbca2a2b7b3015ee 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -75,6 +75,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreWaterEffectTextureUpdates;", &_srtGlobals.srt_bIgnoreWaterEffectTextureUpdates);
+ 
+   _pShell->DeclareSymbol("persistent user INDEX srt_iReflMaxDepth;", &_srtGlobals.srt_iReflMaxDepth);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iUnderwaterMediumMode;", &_srtGlobals.srt_iUnderwaterMediumMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bReflRefrShadows;", &_srtGlobals.srt_bReflRefrShadows);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bReflRefrToIndirect;", &_srtGlobals.srt_bReflRefrToIndirect);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fReflRefrIndexOfRefractionGlass;", &_srtGlobals.srt_fReflRefrIndexOfRefractionGlass);
+@@ -692,7 +693,7 @@ void SSRT::SSRTMain::EndFrame()
+ 
+   RgDrawFrameReflectRefractParams rflParams = {};
+   rflParams.maxReflectRefractDepth = _srtGlobals.srt_iReflMaxDepth;
+-  rflParams.typeOfMediaAroundCamera = (currentScene != nullptr && currentScene->IsCameraInHaze()) ? RG_MEDIA_TYPE_WATER : RG_MEDIA_TYPE_VACUUM;
++  rflParams.typeOfMediaAroundCamera = (currentScene != nullptr && currentScene->IsCameraInWaterMedium(_srtGlobals.srt_iUnderwaterMediumMode)) ? RG_MEDIA_TYPE_WATER : RG_MEDIA_TYPE_VACUUM;
+   rflParams.reflectRefractCastShadows = _srtGlobals.srt_bReflRefrShadows;
+   rflParams.reflectRefractToIndirect = _srtGlobals.srt_bReflRefrToIndirect;
+   rflParams.indexOfRefractionGlass = _srtGlobals.srt_fReflRefrIndexOfRefractionGlass;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 00d457b1f4be477c98a31012aa3da3735ac0b4fd..1b1278a9064c7a20f7564afb27773f8b200a7994 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -67,6 +67,7 @@ struct SSRTGlobals
+   INDEX srt_bIgnoreWaterEffectTextureUpdates = 0;
+ 
+   INDEX srt_iReflMaxDepth = 2;
++  INDEX srt_iUnderwaterMediumMode = 1; // 0: water medium only from haze flag; 1: also when camera sector is under water; 2: only under water
+   bool  srt_bReflRefrShadows = 0;
+   bool  srt_bReflRefrToIndirect = 0;
+   FLOAT srt_fReflRefrIndexOfRefractionGlass = 1.1f;
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.cpp b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+index 689fc90e91f7faa98eba99dd1e6c354eef335715..5899cb8229bf240be7734aa65d3ebb2483104c15 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+@@ -88,6 +88,7 @@ void SSRT::Scene::Update(const CWorldRenderingInfo &info)
+   this->prSEProjectionBackground = info.prProjectionBackground;
+ 
+   isCameraInHaze = false;
++  isCameraUnderwater = false;
+ 
+   // clear previous data
+   sphLights.clear();
+@@ -477,6 +478,23 @@ void SSRT::Scene::AddWarpPortal(CEntity *penBrush, INDEX iMirrorType)
+   warpPortals.insert(st);
+ }
+ 
++void SSRT::Scene::SetCameraIsUnderwater()
++{
++  isCameraUnderwater = true;
++}
++
++bool SSRT::Scene::IsCameraInWaterMedium(INDEX iMode) const
++{
++  // SSTRE: the water medium used to come only from the haze flag (mode 0);
++  // now it can also come from the content type of the sector the camera is in
++  switch (iMode)
++  {
++    case 0:  return IsCameraInHaze();
++    case 2:  return isCameraUnderwater;
++    default: return isCameraUnderwater || IsCameraInHaze();
++  }
++}
++
+ void SSRT::Scene::SetCameraIsInHaze()
+ {
+   isCameraInHaze = true;
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.h b/SamTSE/Sources/Engine/Raytracing/Scene.h
+index 7968fed26cf707bc12f6212b6f7a5d507e5bef28..d072dada6e047f1a9ee938e1f43a1b6270c41a92 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.h
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.h
+@@ -73,6 +73,9 @@ public:
+   void GetNearestToCameraPortalInfo(FLOAT3D &vRefPortalInputPos, FLOAT3D &vRefPortalOutputPos, FLOATmatrix3D &mRefPortalRelativeRotation) const;
+   bool HasBrushWarpPortal(CEntity *penBrush) const;
+   bool IsCameraInHaze() const;
++  void SetCameraIsUnderwater();
++  // mode: srt_iUnderwaterMediumMode
++  bool IsCameraInWaterMedium(INDEX iMode) const;
+   static bool IsBrushMovable(CEntity *penBrush);
+ 
+   const CustomInfo *GetCustomInfo() const;
+@@ -134,6 +137,7 @@ private:
+   CAnyProjection3D  prSEProjectionBackground;
+ 
+   bool              isCameraInHaze;
++  bool              isCameraUnderwater;
+ 
+   // Scene light sources, cleaned up by the end of a frame
+   std::vector<CSphereLight>         sphLights;

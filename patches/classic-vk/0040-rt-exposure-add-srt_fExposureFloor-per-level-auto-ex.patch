@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 20:57:31 +0100
+Subject: [PATCH] rt(exposure): add srt_fExposureFloor (per-level auto-exposure
+ floor default, stays -4)
+
+The per-level reset hard-coded -4, so the cvar srt_fTonemappingMinLogLuminance could not
+be changed persistently. Floors -3 and -2 were measured (EXP-020b): closer to raster on
+TSE 1_2, TFE 09 and TSE 1_3, but darker than raster on TSE 3_1 and tinted on TFE 03, so
+the default is unchanged.
+
+(from m01/light b4e84ddd)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp | 2 +-
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp       | 1 +
+ SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h  | 3 +++
+ SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp | 2 +-
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp       | 1 +
+ SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h  | 3 +++
+ 6 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp b/SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp
+index 2a085d370987e5f2d2aca697d69cc70b7fd083df..356b93aefe797a086f1741a1ab29931bb3ad3498 100644
+--- a/SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp
+@@ -131,7 +131,7 @@ SSRT::CustomInfo::CustomInfo(CWorld *pWorld)
+     _srtGlobals.srt_fSunSaturation = 1.0f;
+     _srtGlobals.srt_fSkyColorMultiplier = 1.0f;
+     _srtGlobals.srt_fSkyColorSaturation = 1.0f;
+-    _srtGlobals.srt_fTonemappingMinLogLuminance = -4;
++    _srtGlobals.srt_fTonemappingMinLogLuminance = _srtGlobals.srt_fExposureFloor;
+     // _srtGlobals.srt_fTonemappingMaxLogLuminance = ;
+     _srtGlobals.srt_fPotentialLightSphFalloffDefault = 1.0f;
+     _srtGlobals.srt_fPotentialLightSphFalloffMultiplier = 1.5f;
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index 0e6bd23b84d60110e1e2118c0d8e1451105e00da..a9329ee4fdf83e7748db16a82569c17f1e209e49 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -48,6 +48,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTonemappingUseDefault;", &_srtGlobals.srt_bTonemappingUseDefault);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fTonemappingWhitePoint;", &_srtGlobals.srt_fTonemappingWhitePoint);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fTonemappingMinLogLuminance;", &_srtGlobals.srt_fTonemappingMinLogLuminance);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fExposureFloor;", &_srtGlobals.srt_fExposureFloor);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fTonemappingMaxLogLuminance;", &_srtGlobals.srt_fTonemappingMaxLogLuminance);
+   _pShell->DeclareSymbol("           user INDEX srt_bShowGradients;", &_srtGlobals.srt_bShowGradients);
+   _pShell->DeclareSymbol("           user INDEX srt_bShowMotionVectors;", &_srtGlobals.srt_bShowMotionVectors);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index a39c6699f00135943ecaa7ce54f9f252c9795357..f93733c9cdbc2279e1544fd42dc324b4594f263a 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -135,6 +135,9 @@ struct SSRTGlobals
+   INDEX srt_bTonemappingUseDefault = 0;
+   FLOAT srt_fTonemappingWhitePoint = 10.0f;
+   FLOAT srt_fTonemappingMinLogLuminance = -4.0f;
++  // per-level default of the auto-exposure floor (log2 luminance). -4 kept: -2/-3 are closer to raster
++  // on some dim interiors but darker than raster on TSE 3_1 and tint TFE 03 (EXP-020b)
++  FLOAT srt_fExposureFloor = -4.0f;
+   FLOAT srt_fTonemappingMaxLogLuminance = 0.0f;
+ 
+   INDEX srt_bFlashlightEnable = 0;
+diff --git a/SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp b/SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp
+index 2a085d370987e5f2d2aca697d69cc70b7fd083df..356b93aefe797a086f1741a1ab29931bb3ad3498 100644
+--- a/SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp
+@@ -131,7 +131,7 @@ SSRT::CustomInfo::CustomInfo(CWorld *pWorld)
+     _srtGlobals.srt_fSunSaturation = 1.0f;
+     _srtGlobals.srt_fSkyColorMultiplier = 1.0f;
+     _srtGlobals.srt_fSkyColorSaturation = 1.0f;
+-    _srtGlobals.srt_fTonemappingMinLogLuminance = -4;
++    _srtGlobals.srt_fTonemappingMinLogLuminance = _srtGlobals.srt_fExposureFloor;
+     // _srtGlobals.srt_fTonemappingMaxLogLuminance = ;
+     _srtGlobals.srt_fPotentialLightSphFalloffDefault = 1.0f;
+     _srtGlobals.srt_fPotentialLightSphFalloffMultiplier = 1.5f;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index 0e6bd23b84d60110e1e2118c0d8e1451105e00da..a9329ee4fdf83e7748db16a82569c17f1e209e49 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -48,6 +48,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTonemappingUseDefault;", &_srtGlobals.srt_bTonemappingUseDefault);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fTonemappingWhitePoint;", &_srtGlobals.srt_fTonemappingWhitePoint);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fTonemappingMinLogLuminance;", &_srtGlobals.srt_fTonemappingMinLogLuminance);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fExposureFloor;", &_srtGlobals.srt_fExposureFloor);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fTonemappingMaxLogLuminance;", &_srtGlobals.srt_fTonemappingMaxLogLuminance);
+   _pShell->DeclareSymbol("           user INDEX srt_bShowGradients;", &_srtGlobals.srt_bShowGradients);
+   _pShell->DeclareSymbol("           user INDEX srt_bShowMotionVectors;", &_srtGlobals.srt_bShowMotionVectors);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index a39c6699f00135943ecaa7ce54f9f252c9795357..f93733c9cdbc2279e1544fd42dc324b4594f263a 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -135,6 +135,9 @@ struct SSRTGlobals
+   INDEX srt_bTonemappingUseDefault = 0;
+   FLOAT srt_fTonemappingWhitePoint = 10.0f;
+   FLOAT srt_fTonemappingMinLogLuminance = -4.0f;
++  // per-level default of the auto-exposure floor (log2 luminance). -4 kept: -2/-3 are closer to raster
++  // on some dim interiors but darker than raster on TSE 3_1 and tint TFE 03 (EXP-020b)
++  FLOAT srt_fExposureFloor = -4.0f;
+   FLOAT srt_fTonemappingMaxLogLuminance = 0.0f;
+ 
+   INDEX srt_bFlashlightEnable = 0;

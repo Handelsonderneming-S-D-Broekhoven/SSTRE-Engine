@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 20:17:17 +0100
+Subject: [PATCH] rt(fx): storm/lightning shade scale for RT sun and sky
+ (srt_iAnimatedBlendMode)
+
+World blending entry 9 (STXF_BLEND_SHADE, animated by the storm and lightning
+flash) is lighting in SE; RT ignores layer colours. Scale the RT directional
+light and sky multiplier by its linear luminance. 0 = preview2 behaviour.
+Hooks: CustomInfo::GetStormShadeScale, RTLights.cpp directional light, SSRT.cpp skyColorMultiplier.
+
+(from m01/fxt 63e2b2b8)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp | 17 +++++++++++++++++
+ SamTFE/Sources/Engine/Raytracing/CustomInfo.h   |  2 ++
+ SamTFE/Sources/Engine/Raytracing/RTLights.cpp   |  1 +
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp       |  3 ++-
+ SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h  |  1 +
+ SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp | 17 +++++++++++++++++
+ SamTSE/Sources/Engine/Raytracing/CustomInfo.h   |  2 ++
+ SamTSE/Sources/Engine/Raytracing/RTLights.cpp   |  1 +
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp       |  3 ++-
+ SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h  |  1 +
+ 10 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp b/SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp
+index 356b93aefe797a086f1741a1ab29931bb3ad3498..eeeb8971c6be25402481ca9cdf4b749938501543 100644
+--- a/SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp
+@@ -775,6 +775,23 @@ FLOAT SSRT::CustomInfo::GetSkyIntensity() const
+     (bSkyboxIntensityDependsOnSkyClouds ? Lerp(1.0f, fSkyboxCloudyIntensity, fSkyCloudsOpacity) : 1.0f);
+ }
+ 
++// FXT2: SE animates world blending entry 9 ("Wsc shade", STXF_BLEND_SHADE) with the storm and the lightning
++// flash (WorldBase.es). Shade layers are lighting in SE, which RT ignores (IGNORE_BRUSH_COLOR), so the equivalent
++// is to scale the RT sun and sky by the entry's luminance, in linear space. White (no storm) gives 1.
++FLOAT SSRT::CustomInfo::GetStormShadeScale() const
++{
++  if (_srtGlobals.srt_iAnimatedBlendMode <= 0 || pWorld == nullptr)
++  {
++    return 1.0f;
++  }
++  const COLOR c = pWorld->wo_atbTextureBlendings[9].tb_colMultiply;
++  const FLOAT r = ((c >> CT_RSHIFT) & 0xFF) / 255.0f;
++  const FLOAT g = ((c >> CT_GSHIFT) & 0xFF) / 255.0f;
++  const FLOAT b = ((c >> CT_BSHIFT) & 0xFF) / 255.0f;
++  const FLOAT lum = Clamp(0.2126f * r + 0.7152f * g + 0.0722f * b, 0.0f, 1.0f);
++  return powf(lum, 2.2f);
++}
++
+ FLOAT SSRT::CustomInfo::GetSkySaturation() const
+ {
+   return _srtGlobals.srt_fSkyColorSaturation;
+diff --git a/SamTFE/Sources/Engine/Raytracing/CustomInfo.h b/SamTFE/Sources/Engine/Raytracing/CustomInfo.h
+index 67379c3691ac9dcec0f537807ece6c03db921df5..74b1b8709efc9345ef0132f5f03c9a6736986a9f 100644
+--- a/SamTFE/Sources/Engine/Raytracing/CustomInfo.h
++++ b/SamTFE/Sources/Engine/Raytracing/CustomInfo.h
+@@ -104,6 +104,8 @@ public:
+   FLOAT3D GetAnimatedSunDirection(const FLOAT3D &vOriginalEuler) const;
+   FLOAT GetCloudsOpacity() const;
+   FLOAT GetSkyIntensity() const;
++  // FXT2 (srt_iAnimatedBlendMode): sun/sky multiplier from the animated world shade blending (storm, lightning flash)
++  FLOAT GetStormShadeScale() const;
+   FLOAT GetSkySaturation() const;
+   RgSkyType GetLevelSkyType() const;
+   FLOAT GetFlashlightIntensityForLevel(const FLOAT3D &vCameraPosition) const;
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTLights.cpp b/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
+index 7dcb1fcb28db7a33be785328bd25303592f95547..56925985819a9930d80a0702e48bb567661ace81 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
+@@ -843,6 +843,7 @@ static void RT_AddLight(const CLightSource *plsLight, SSRT::Scene *pScene)
+     light.direction = RT_GetDirectionalLightDirection(plsLight, pScene);
+     light.color = RT_GetDirectionalLightColor(plsLight) * 
+                   _srtGlobals.srt_fSunIntensity * 
++                  pScene->GetCustomInfo()->GetStormShadeScale() *
+                   (1.0 - pScene->GetCustomInfo()->GetCloudsOpacity());
+ 
+     pScene->AddLight(light);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index e746b68e263f0adf0337d0f91bc320a1542bbdb3..99fafb2eb68e7ab02582457f301f75e447177761 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -67,6 +67,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("           user INDEX srt_iEffectCensus;", &_srtGlobals.srt_iEffectCensus);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentBrushMode;", &_srtGlobals.srt_iTranslucentBrushMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iAdditiveEffectMode;", &_srtGlobals.srt_iAdditiveEffectMode);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iAnimatedBlendMode;", &_srtGlobals.srt_iAnimatedBlendMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iEffectModelShading;", &_srtGlobals.srt_iEffectModelShading);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTexturesOriginalSRGB;", &_srtGlobals.srt_bTexturesOriginalSRGB);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreDynamicTexCoords;", &_srtGlobals.srt_bIgnoreDynamicTexCoords);
+@@ -648,7 +649,7 @@ void SSRT::SSRTMain::EndFrame()
+ 
+     skyParams.skyViewerPosition = { backgroundViewerPos(1), backgroundViewerPos(2), backgroundViewerPos(3) };
+     skyParams.skyColorDefault = { 0, 0, 0 };
+-    skyParams.skyColorMultiplier = currentScene == nullptr ? 1.0f : currentScene->GetCustomInfo()->GetSkyIntensity() * _srtGlobals.srt_fFixSkyIntensityGlobal;
++    skyParams.skyColorMultiplier = currentScene == nullptr ? 1.0f : currentScene->GetCustomInfo()->GetSkyIntensity() * currentScene->GetCustomInfo()->GetStormShadeScale() * _srtGlobals.srt_fFixSkyIntensityGlobal;
+     skyParams.skyColorSaturation = currentScene == nullptr ? 1.0f : currentScene->GetCustomInfo()->GetSkySaturation();
+   }
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 584ac1e3c0bc0fafbdf318b94354388a0848402f..aeba91cf1f82ec42779daa329740b4768156209c 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -50,6 +50,7 @@ struct SSRTGlobals
+   // surface colour only); 1 = apply SE model shading (FindModelLights + AdjustShadingParameters,
+   // per-vertex as in RenderModel_View) to non-fullbright rasterized model surfaces, as raster does
+   INDEX srt_iEffectModelShading = 1;
++  INDEX srt_iAnimatedBlendMode = 1;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+   // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)
+diff --git a/SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp b/SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp
+index 356b93aefe797a086f1741a1ab29931bb3ad3498..eeeb8971c6be25402481ca9cdf4b749938501543 100644
+--- a/SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp
+@@ -775,6 +775,23 @@ FLOAT SSRT::CustomInfo::GetSkyIntensity() const
+     (bSkyboxIntensityDependsOnSkyClouds ? Lerp(1.0f, fSkyboxCloudyIntensity, fSkyCloudsOpacity) : 1.0f);
+ }
+ 
++// FXT2: SE animates world blending entry 9 ("Wsc shade", STXF_BLEND_SHADE) with the storm and the lightning
++// flash (WorldBase.es). Shade layers are lighting in SE, which RT ignores (IGNORE_BRUSH_COLOR), so the equivalent
++// is to scale the RT sun and sky by the entry's luminance, in linear space. White (no storm) gives 1.
++FLOAT SSRT::CustomInfo::GetStormShadeScale() const
++{
++  if (_srtGlobals.srt_iAnimatedBlendMode <= 0 || pWorld == nullptr)
++  {
++    return 1.0f;
++  }
++  const COLOR c = pWorld->wo_atbTextureBlendings[9].tb_colMultiply;
++  const FLOAT r = ((c >> CT_RSHIFT) & 0xFF) / 255.0f;
++  const FLOAT g = ((c >> CT_GSHIFT) & 0xFF) / 255.0f;
++  const FLOAT b = ((c >> CT_BSHIFT) & 0xFF) / 255.0f;
++  const FLOAT lum = Clamp(0.2126f * r + 0.7152f * g + 0.0722f * b, 0.0f, 1.0f);
++  return powf(lum, 2.2f);
++}
++
+ FLOAT SSRT::CustomInfo::GetSkySaturation() const
+ {
+   return _srtGlobals.srt_fSkyColorSaturation;
+diff --git a/SamTSE/Sources/Engine/Raytracing/CustomInfo.h b/SamTSE/Sources/Engine/Raytracing/CustomInfo.h
+index 67379c3691ac9dcec0f537807ece6c03db921df5..74b1b8709efc9345ef0132f5f03c9a6736986a9f 100644
+--- a/SamTSE/Sources/Engine/Raytracing/CustomInfo.h
++++ b/SamTSE/Sources/Engine/Raytracing/CustomInfo.h
+@@ -104,6 +104,8 @@ public:
+   FLOAT3D GetAnimatedSunDirection(const FLOAT3D &vOriginalEuler) const;
+   FLOAT GetCloudsOpacity() const;
+   FLOAT GetSkyIntensity() const;
++  // FXT2 (srt_iAnimatedBlendMode): sun/sky multiplier from the animated world shade blending (storm, lightning flash)
++  FLOAT GetStormShadeScale() const;
+   FLOAT GetSkySaturation() const;
+   RgSkyType GetLevelSkyType() const;
+   FLOAT GetFlashlightIntensityForLevel(const FLOAT3D &vCameraPosition) const;
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTLights.cpp b/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
+index 7dcb1fcb28db7a33be785328bd25303592f95547..56925985819a9930d80a0702e48bb567661ace81 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
+@@ -843,6 +843,7 @@ static void RT_AddLight(const CLightSource *plsLight, SSRT::Scene *pScene)
+     light.direction = RT_GetDirectionalLightDirection(plsLight, pScene);
+     light.color = RT_GetDirectionalLightColor(plsLight) * 
+                   _srtGlobals.srt_fSunIntensity * 
++                  pScene->GetCustomInfo()->GetStormShadeScale() *
+                   (1.0 - pScene->GetCustomInfo()->GetCloudsOpacity());
+ 
+     pScene->AddLight(light);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index e746b68e263f0adf0337d0f91bc320a1542bbdb3..99fafb2eb68e7ab02582457f301f75e447177761 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -67,6 +67,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("           user INDEX srt_iEffectCensus;", &_srtGlobals.srt_iEffectCensus);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentBrushMode;", &_srtGlobals.srt_iTranslucentBrushMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iAdditiveEffectMode;", &_srtGlobals.srt_iAdditiveEffectMode);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iAnimatedBlendMode;", &_srtGlobals.srt_iAnimatedBlendMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iEffectModelShading;", &_srtGlobals.srt_iEffectModelShading);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTexturesOriginalSRGB;", &_srtGlobals.srt_bTexturesOriginalSRGB);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreDynamicTexCoords;", &_srtGlobals.srt_bIgnoreDynamicTexCoords);
+@@ -648,7 +649,7 @@ void SSRT::SSRTMain::EndFrame()
+ 
+     skyParams.skyViewerPosition = { backgroundViewerPos(1), backgroundViewerPos(2), backgroundViewerPos(3) };
+     skyParams.skyColorDefault = { 0, 0, 0 };
+-    skyParams.skyColorMultiplier = currentScene == nullptr ? 1.0f : currentScene->GetCustomInfo()->GetSkyIntensity() * _srtGlobals.srt_fFixSkyIntensityGlobal;
++    skyParams.skyColorMultiplier = currentScene == nullptr ? 1.0f : currentScene->GetCustomInfo()->GetSkyIntensity() * currentScene->GetCustomInfo()->GetStormShadeScale() * _srtGlobals.srt_fFixSkyIntensityGlobal;
+     skyParams.skyColorSaturation = currentScene == nullptr ? 1.0f : currentScene->GetCustomInfo()->GetSkySaturation();
+   }
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 584ac1e3c0bc0fafbdf318b94354388a0848402f..aeba91cf1f82ec42779daa329740b4768156209c 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -50,6 +50,7 @@ struct SSRTGlobals
+   // surface colour only); 1 = apply SE model shading (FindModelLights + AdjustShadingParameters,
+   // per-vertex as in RenderModel_View) to non-fullbright rasterized model surfaces, as raster does
+   INDEX srt_iEffectModelShading = 1;
++  INDEX srt_iAnimatedBlendMode = 1;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+   // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)

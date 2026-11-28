@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 21:08:44 +0100
+Subject: [PATCH] rt(raster): srt_bRasterDepthBehindRefraction defaults to 0
+ (no repro yet)
+
+Gamma blending stays on (EXP-022 A1: particle contribution matches
+Vulkan); the refraction depth is kept off until a water/glass scene
+shows it better.
+
+(from m01/fxp 769e62aa)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp | 5 +++--
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp | 5 +++--
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index 4df0c1164e515ea506b6bd6c3ff3fcc89fecc4e2..dded9e6fac5503fbbe1bd4a3afe5322f362a5a96 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -39,8 +39,9 @@ void RT_Particle_DeclareShellSymbols(); // RTParticles.cpp (SSTRE, POC-84)
+ // (particles, rasterized translucent geometry). 0 = Serious-Engine-RT / preview2 behaviour.
+ // blend in gamma space, as the SE1 raster renderers do
+ static INDEX srt_bRasterGammaBlend = 1;
+-// depth test against the surface seen through refractive geometry (water, glass)
+-static INDEX srt_bRasterDepthBehindRefraction = 1;
++// depth test against the surface seen through refractive geometry (water, glass);
++// off by default until a water/glass repro shows it better (EXP-022)
++static INDEX srt_bRasterDepthBehindRefraction = 0;
+ 
+ 
+ void SSRT::SSRTMain::InitShellVariables()
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index 4df0c1164e515ea506b6bd6c3ff3fcc89fecc4e2..dded9e6fac5503fbbe1bd4a3afe5322f362a5a96 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -39,8 +39,9 @@ void RT_Particle_DeclareShellSymbols(); // RTParticles.cpp (SSTRE, POC-84)
+ // (particles, rasterized translucent geometry). 0 = Serious-Engine-RT / preview2 behaviour.
+ // blend in gamma space, as the SE1 raster renderers do
+ static INDEX srt_bRasterGammaBlend = 1;
+-// depth test against the surface seen through refractive geometry (water, glass)
+-static INDEX srt_bRasterDepthBehindRefraction = 1;
++// depth test against the surface seen through refractive geometry (water, glass);
++// off by default until a water/glass repro shows it better (EXP-022)
++static INDEX srt_bRasterDepthBehindRefraction = 0;
+ 
+ 
+ void SSRT::SSRTMain::InitShellVariables()

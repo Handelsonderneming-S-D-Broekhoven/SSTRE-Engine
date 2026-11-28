@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 21:20:30 +0100
+Subject: [PATCH] rt(fx): translucent alpha-channel model surfaces keep the
+ blended path (srt_iTranslucentModelMode)
+
+Blood stains/spills (STT_TRANSLUCENT, alpha channel) were forced to alpha test by
+the per-texture alpha_test list: hard-edged, dithered cut-outs. They now stay on
+the rasterized blend path with SE shading. 0 = preview2 behaviour. RTModels.cpp only.
+
+(from m01/fxt dede1306)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/RTModels.cpp  | 5 +++++
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp      | 1 +
+ SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h | 1 +
+ SamTSE/Sources/Engine/Raytracing/RTModels.cpp  | 5 +++++
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp      | 1 +
+ SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h | 1 +
+ 6 files changed, 14 insertions(+)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+index 6b9c5f917db768cefa6449eb54d18a064eb9ff2f..120d03cb4c7c6b23339c0d0e1933df013fba6ebe 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -517,7 +517,12 @@ static void FlushModelInfo(ULONG entityID,
+   // if alpha test forced by the texture
+   // (FXT M0.1: not for additive/multiplicative surfaces when srt_iAdditiveEffectMode > 0)
+   const bool isAdditiveSurface = stt == STT_ADD || stt == STT_MULTIPLY;
++  // FXT2 (srt_iTranslucentModelMode): a STT_TRANSLUCENT surface with a smooth alpha channel keeps its blended
++  // rasterized path as well; alpha test makes it a hard-edged cut-out (blood stains and spills, decals)
++  const bool keepTranslucentBlend = _srtGlobals.srt_iTranslucentModelMode > 0 && stt == STT_TRANSLUCENT &&
++                                    modelInfo.isRasterized && td != nullptr && (td->td_ulFlags & TEX_ALPHACHANNEL);
+   if ((modelInfo.passThroughType != RG_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED || modelInfo.isRasterized) &&
++      !keepTranslucentBlend &&
+       !(_srtGlobals.srt_iAdditiveEffectMode > 0 && isAdditiveSurface && !isRasterizedSky))
+   {
+     if (pScene->GetCustomInfo()->IsAlphaTestForced(to))
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index 99fafb2eb68e7ab02582457f301f75e447177761..de8850d98e0ae0139c50249960f1774f4050a54b 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -68,6 +68,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentBrushMode;", &_srtGlobals.srt_iTranslucentBrushMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iAdditiveEffectMode;", &_srtGlobals.srt_iAdditiveEffectMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iAnimatedBlendMode;", &_srtGlobals.srt_iAnimatedBlendMode);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentModelMode;", &_srtGlobals.srt_iTranslucentModelMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iEffectModelShading;", &_srtGlobals.srt_iEffectModelShading);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTexturesOriginalSRGB;", &_srtGlobals.srt_bTexturesOriginalSRGB);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreDynamicTexCoords;", &_srtGlobals.srt_bIgnoreDynamicTexCoords);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index aeba91cf1f82ec42779daa329740b4768156209c..00d457b1f4be477c98a31012aa3da3735ac0b4fd 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -51,6 +51,7 @@ struct SSRTGlobals
+   // per-vertex as in RenderModel_View) to non-fullbright rasterized model surfaces, as raster does
+   INDEX srt_iEffectModelShading = 1;
+   INDEX srt_iAnimatedBlendMode = 1;
++  INDEX srt_iTranslucentModelMode = 1;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+   // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+index 6b9c5f917db768cefa6449eb54d18a064eb9ff2f..120d03cb4c7c6b23339c0d0e1933df013fba6ebe 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -517,7 +517,12 @@ static void FlushModelInfo(ULONG entityID,
+   // if alpha test forced by the texture
+   // (FXT M0.1: not for additive/multiplicative surfaces when srt_iAdditiveEffectMode > 0)
+   const bool isAdditiveSurface = stt == STT_ADD || stt == STT_MULTIPLY;
++  // FXT2 (srt_iTranslucentModelMode): a STT_TRANSLUCENT surface with a smooth alpha channel keeps its blended
++  // rasterized path as well; alpha test makes it a hard-edged cut-out (blood stains and spills, decals)
++  const bool keepTranslucentBlend = _srtGlobals.srt_iTranslucentModelMode > 0 && stt == STT_TRANSLUCENT &&
++                                    modelInfo.isRasterized && td != nullptr && (td->td_ulFlags & TEX_ALPHACHANNEL);
+   if ((modelInfo.passThroughType != RG_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED || modelInfo.isRasterized) &&
++      !keepTranslucentBlend &&
+       !(_srtGlobals.srt_iAdditiveEffectMode > 0 && isAdditiveSurface && !isRasterizedSky))
+   {
+     if (pScene->GetCustomInfo()->IsAlphaTestForced(to))
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index 99fafb2eb68e7ab02582457f301f75e447177761..de8850d98e0ae0139c50249960f1774f4050a54b 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -68,6 +68,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentBrushMode;", &_srtGlobals.srt_iTranslucentBrushMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iAdditiveEffectMode;", &_srtGlobals.srt_iAdditiveEffectMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iAnimatedBlendMode;", &_srtGlobals.srt_iAnimatedBlendMode);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentModelMode;", &_srtGlobals.srt_iTranslucentModelMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iEffectModelShading;", &_srtGlobals.srt_iEffectModelShading);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTexturesOriginalSRGB;", &_srtGlobals.srt_bTexturesOriginalSRGB);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreDynamicTexCoords;", &_srtGlobals.srt_bIgnoreDynamicTexCoords);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index aeba91cf1f82ec42779daa329740b4768156209c..00d457b1f4be477c98a31012aa3da3735ac0b4fd 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -51,6 +51,7 @@ struct SSRTGlobals
+   // per-vertex as in RenderModel_View) to non-fullbright rasterized model surfaces, as raster does
+   INDEX srt_iEffectModelShading = 1;
+   INDEX srt_iAnimatedBlendMode = 1;
++  INDEX srt_iTranslucentModelMode = 1;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+   // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)
