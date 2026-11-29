@@ -1,0 +1,1915 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 18:26:27 +0100
+Subject: [PATCH] ui(menu): aspect-safe menu canvas, console text scale, layout
+ debug (POC-87/88)
+
+Menu gadgets keep their normalized [0,1] boxes but are laid out on a
+centred canvas whose aspect is clamped to [sam_fUIMinAspect,
+sam_fUIMaxAspect] (default 5:4..16:9); backgrounds still cover the
+window. sam_iUILayout=0 restores the legacy full-window stretch.
+
+- SetAdjusters: table-driven; menu constants follow the canvas ratio
+  (continuous bucket selection in layout 1), game FOV/HUD constants keep
+  the original exact-ratio selection on the full drawport.
+- Cursor translated into canvas space; slider hit boxes use the canvas
+  instead of the view drawport.
+- Corner logos, EAX logo and level thumbnail keep their aspect.
+- Popup box and dimming relative to the canvas / whole window.
+- con_fTextScale (GameMP): console and last-lines text scale, 0 = auto
+  (integer floor(height/720), 1.0 below 1440 lines).
+- sam_iUIDebugLayout: 1 draws hit/text boxes, 2 logs UILAYOUT/UIGADGET/
+  UIFOCUS lines with overlap/clip/misalignment checks for harnesses.
+- MenuNavigate(MenuNavCommand) / MenuGetFocusedGadget(): device-neutral
+  entry points onto the existing focus graph for later controller input.
+
+TFE and TSE trees changed identically.
+
+(from m01/ui1 9cafcd29)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/GameMP/Console.cpp          |  25 ++-
+ SamTFE/Sources/GameMP/Game.cpp             |   3 +
+ SamTFE/Sources/SeriousSam/Menu.cpp         | 205 +++++++++++++++++---
+ SamTFE/Sources/SeriousSam/Menu.h           |  10 +
+ SamTFE/Sources/SeriousSam/MenuGadgets.cpp  |  42 +++-
+ SamTFE/Sources/SeriousSam/MenuGadgets.h    |   6 +
+ SamTFE/Sources/SeriousSam/MenuPrinting.cpp |  57 ++++++
+ SamTFE/Sources/SeriousSam/MenuPrinting.h   |   9 +
+ SamTFE/Sources/SeriousSam/SeriousSam.cpp   | 212 ++++++++++-----------
+ SamTSE/Sources/GameMP/Console.cpp          |  25 ++-
+ SamTSE/Sources/GameMP/Game.cpp             |   3 +
+ SamTSE/Sources/SeriousSam/Menu.cpp         | 205 +++++++++++++++++---
+ SamTSE/Sources/SeriousSam/Menu.h           |  10 +
+ SamTSE/Sources/SeriousSam/MenuGadgets.cpp  |  42 +++-
+ SamTSE/Sources/SeriousSam/MenuGadgets.h    |   6 +
+ SamTSE/Sources/SeriousSam/MenuPrinting.cpp |  57 ++++++
+ SamTSE/Sources/SeriousSam/MenuPrinting.h   |   9 +
+ SamTSE/Sources/SeriousSam/SeriousSam.cpp   | 212 ++++++++++-----------
+ 18 files changed, 852 insertions(+), 286 deletions(-)
+
+diff --git a/SamTFE/Sources/GameMP/Console.cpp b/SamTFE/Sources/GameMP/Console.cpp
+index 3d9f0ae52af1e39077b45e9558a92870e24d4eec..3f89d012170afa031822a913b655d58b90f90237 100644
+--- a/SamTFE/Sources/GameMP/Console.cpp
++++ b/SamTFE/Sources/GameMP/Console.cpp
+@@ -38,6 +38,14 @@ static INDEX ctConsoleLinesOnScreen;
+ static INDEX con_iFirstLine = 1;
+ extern FLOAT con_fHeightFactor;
+ extern FLOAT con_tmLastLines;
++extern FLOAT con_fTextScale;
++
++// SSTRE (POC-87): console text scale for the given drawport height
++static FLOAT ConsoleTextScale(PIX pixHeight)
++{
++  if (con_fTextScale>0.0f) return Clamp(con_fTextScale, 0.5f, 6.0f);
++  return Clamp((FLOAT)floor(pixHeight/720.0f), 1.0f, 4.0f);
++}
+ 
+ // find a line with given number in a multi-line string counting from end of string
+ BOOL GetLineCountBackward(const char *pchrStringStart, const char *pchrStringEnd, 
+@@ -161,7 +169,8 @@ void CGame::ConsoleRender(CDrawPort *pdp)
+   #endif
+   INDEX iBackwardLine = con_iFirstLine;
+   if( iBackwardLine>1) Swap( colLight, colDark);
+-  PIX pixLineSpacing = _pfdConsoleFont->fd_pixCharHeight + _pfdConsoleFont->fd_pixLineSpacing;
++  const FLOAT fTextScale = ConsoleTextScale(pdp->GetHeight());
++  PIX pixLineSpacing = (PIX)((_pfdConsoleFont->fd_pixCharHeight + _pfdConsoleFont->fd_pixLineSpacing)*fTextScale);
+ 
+   LCDRenderClouds1();
+   LCDRenderGrid();
+@@ -176,8 +185,9 @@ void CGame::ConsoleRender(CDrawPort *pdp)
+ 
+   // setup font
+   PIX pixTextX = (PIX)(dpConsole.GetWidth()*0.01f);
+-  PIX pixYLine = dpConsole.GetHeight()-14;
++  PIX pixYLine = dpConsole.GetHeight()-(PIX)(14*fTextScale);
+   dpConsole.SetFont( _pfdConsoleFont);
++  dpConsole.SetTextScaling( fTextScale);
+ 
+   // print editing line of text
+   dpConsole.SetTextMode(-1);
+@@ -197,7 +207,7 @@ void CGame::ConsoleRender(CDrawPort *pdp)
+     FLOAT fTextScalingX = dpConsole.dp_fTextScaling * dpConsole.dp_fTextAspect;
+     PIX pixCellSize = (PIX) (_pfdConsoleFont->fd_pixCharWidth * fTextScalingX + dpConsole.dp_pixTextCharSpacing);
+     PIX pixCursorX  = pixTextX + (iCursorPos+strlen(strPrompt))*pixCellSize;
+-    dpConsole.PutText( strCursor, pixCursorX, pixYLine+2, colDark);
++    dpConsole.PutText( strCursor, pixCursorX, pixYLine+(PIX)(2*fTextScale), colDark);
+   }
+ 
+   // render previous outputs
+@@ -228,7 +238,12 @@ void CGame::ConsolePrintLastLines(CDrawPort *pdp)
+   // setup font
+   _pfdConsoleFont->SetFixedWidth();
+   pdp->SetFont( _pfdConsoleFont);
+-  PIX pixCharHeight = _pfdConsoleFont->GetHeight() -1;
++  const FLOAT fOldScaling = pdp->dp_fTextScaling;
++  const FLOAT fOldAspect  = pdp->dp_fTextAspect;
++  const FLOAT fTextScale  = ConsoleTextScale(pdp->GetHeight());
++  pdp->SetTextScaling( fTextScale);
++  pdp->SetTextAspect( 1.0f);
++  PIX pixCharHeight = (PIX)((_pfdConsoleFont->GetHeight() -1)*fTextScale);
+   // put some filter underneath for easier reading
+   pdp->Fill( 0, 0, pdp->GetWidth(), pixCharHeight*ctLines, C_BLACK|128);
+   // for each line
+@@ -240,6 +255,8 @@ void CGame::ConsolePrintLastLines(CDrawPort *pdp)
+     pdp->PutText( strLine, 0, pixCharHeight*(ctLines-iLine-1), SE_COL_BLUE_LIGHT|255);
+     #endif
+   }
++  pdp->SetTextScaling( fOldScaling);
++  pdp->SetTextAspect( fOldAspect);
+ }
+ 
+ 
+diff --git a/SamTFE/Sources/GameMP/Game.cpp b/SamTFE/Sources/GameMP/Game.cpp
+index 02d027cf10e8e498575252108308533e0bf37caf..34de5c2daa446f125014b340d215306d77aca582 100644
+--- a/SamTFE/Sources/GameMP/Game.cpp
++++ b/SamTFE/Sources/GameMP/Game.cpp
+@@ -39,6 +39,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ 
+ FLOAT con_fHeightFactor = 0.5f;
+ FLOAT con_tmLastLines   = 5.0f;
++// SSTRE (POC-87): scale of the fixed-pixel console font; 0 = auto (integer steps of height/720, 1.0 below 1440 lines)
++FLOAT con_fTextScale    = 0.0f;
+ INDEX con_bTalk = 0;
+ CTimerValue _tvMenuQuickSave((__int64) 0);
+ 
+@@ -1315,6 +1317,7 @@ void CGame::InitInternal( void)
+ 
+   _pShell->DeclareSymbol("persistent user FLOAT con_fHeightFactor;", (void *)&con_fHeightFactor);
+   _pShell->DeclareSymbol("persistent user FLOAT con_tmLastLines;",   (void *)&con_tmLastLines);
++  _pShell->DeclareSymbol("persistent user FLOAT con_fTextScale;",    (void *)&con_fTextScale);
+   _pShell->DeclareSymbol("user INDEX con_bTalk;", (void *)&con_bTalk);
+   _pShell->DeclareSymbol("user void ReportDemoProfile(void);", (void *)&ReportDemoProfile);
+   _pShell->DeclareSymbol("user void DumpDemoProfile(void);",   (void *)&DumpDemoProfile);
+diff --git a/SamTFE/Sources/SeriousSam/Menu.cpp b/SamTFE/Sources/SeriousSam/Menu.cpp
+index 03c008d9f65ee5dc4f119a57c53aecc8e8eca446..ed66e29e179a7ab56f527368341c970b6b3ea61b 100644
+--- a/SamTFE/Sources/SeriousSam/Menu.cpp
++++ b/SamTFE/Sources/SeriousSam/Menu.cpp
+@@ -2684,6 +2684,9 @@ void MenuUpdateMouseFocus(void)
+     const PIX pixHeight = pdp->GetHeight();
+     pt.y -= (LONG) ((pixHeight/0.75f-pixHeight)/2);
+   }
++  // SSTRE: gadget boxes live on the (possibly centred) menu canvas
++  pt.x -= MenuCanvasOffsetI();
++  pt.y -= MenuCanvasOffsetJ();
+   _pixCursorPosI += pt.x-_pixCursorExternPosI;
+   _pixCursorPosJ  = _pixCursorExternPosJ;
+   _pixCursorExternPosI = pt.x;
+@@ -2772,7 +2775,119 @@ void SetMenuLerping(void)
+ }
+ 
+ 
+-// render mouse cursor if needed
++// SSTRE (POC-88): focused gadget of the current menu, or NULL
++CMenuGadget *MenuGetFocusedGadget(void)
++{
++  if (pgmCurrentMenu==NULL) return NULL;
++  FOREACHINLIST( CMenuGadget, mg_lnNode, pgmCurrentMenu->gm_lhGadgets, itmg) {
++    if( itmg->mg_bFocused) return &itmg.Current();
++  }
++  return NULL;
++}
++
++// SSTRE (POC-88): device-independent navigation; same path as the keyboard
++void MenuNavigate(enum MenuNavCommand mnc)
++{
++  static const int aiVKeys[] = { VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_PRIOR, VK_NEXT };
++  if ((INDEX)mnc<0 || (INDEX)mnc>=(INDEX)ARRAYCOUNT(aiVKeys)) return;
++  MenuOnKeyDown(aiVKeys[mnc]);
++}
++
++extern INDEX sam_iUIDebugLayout;
++extern INDEX sam_iUILayout;
++
++// SSTRE layout validation: outline the canvas, hit boxes and drawn text of the current menu
++static void UIDebugDrawLayout(CDrawPort *pdpCanvas)
++{
++  _pGame->LCDSetDrawport(pdpCanvas);
++  _pGame->LCDDrawBox(0, -1, PIXaabbox2D(PIX2D(1,1), PIX2D(pdpCanvas->GetWidth()-1, pdpCanvas->GetHeight()-1)), C_YELLOW|255);
++  FOREACHINLIST( CMenuGadget, mg_lnNode, pgmCurrentMenu->gm_lhGadgets, itmg) {
++    if (!itmg->mg_bVisible) continue;
++    PIXaabbox2D box = FloatBoxToPixBox(pdpCanvas, itmg->mg_boxOnScreen);
++    _pGame->LCDDrawBox(0, -1, box, (itmg->mg_bFocused ? C_RED : C_MAGENTA)|192);
++    if (itmg->mg_bHasText) {
++      _pGame->LCDDrawBox(0, -1, itmg->mg_boxLastText, C_CYAN|160);
++    }
++  }
++}
++
++// SSTRE layout validation: one log block per (menu, window size) and one line per focus change
++static void UIDebugLogLayout(CDrawPort *pdpFull, CDrawPort *pdpCanvas)
++{
++  static const CGameMenu *pgmLast = NULL;
++  static PIX pixLastW = -1, pixLastH = -1;
++  static INDEX ctFramesSame = 0;
++  static const CMenuGadget *pmgLastFocus = NULL;
++  const CMenuGadget *pmgFocus = MenuGetFocusedGadget();
++  if (pmgFocus!=pmgLastFocus) {
++    pmgLastFocus = pmgFocus;
++    if (pmgFocus!=NULL) {
++      PIXaabbox2D box = FloatBoxToPixBox(pdpCanvas, pmgFocus->mg_boxOnScreen);
++      CPrintF("UIFOCUS menu=%s box=%d,%d,%d,%d\n", pgmCurrentMenu->gm_strName,
++        box.Min()(1), box.Min()(2), box.Max()(1), box.Max()(2));
++    }
++  }
++  // log once the menu has been stable for a few frames (lists filled, gadgets appeared)
++  if (pgmLast!=pgmCurrentMenu || pixLastW!=pdpFull->GetWidth() || pixLastH!=pdpFull->GetHeight()) {
++    pgmLast = pgmCurrentMenu; pixLastW = pdpFull->GetWidth(); pixLastH = pdpFull->GetHeight();
++    ctFramesSame = 0;
++    return;
++  }
++  if (++ctFramesSame!=10) return;
++
++  const PIX pixCW = pdpCanvas->GetWidth();
++  const PIX pixCH = pdpCanvas->GetHeight();
++  CPrintF("UILAYOUT begin menu=%s window=%dx%d layout=%d canvas=%d,%d,%d,%d\n", pgmCurrentMenu->gm_strName,
++    pdpFull->GetWidth(), pdpFull->GetHeight(), sam_iUILayout,
++    MenuCanvasOffsetI(), MenuCanvasOffsetJ(), pixCW, pixCH);
++  INDEX iGadget = 0;
++  INDEX ctOverlap = 0, ctClip = 0, ctMisaligned = 0, ctVisible = 0;
++  PIX pixMinTextH = 100000;
++  FOREACHINLIST( CMenuGadget, mg_lnNode, pgmCurrentMenu->gm_lhGadgets, itmg) {
++    CMenuGadget &mg = *itmg;
++    iGadget++;
++    if (!mg.mg_bVisible) continue;
++    ctVisible++;
++    PIXaabbox2D box = FloatBoxToPixBox(pdpCanvas, mg.mg_boxOnScreen);
++    BOOL bSelectable = mg.mg_pmgUp!=NULL || mg.mg_pmgDown!=NULL || mg.mg_pmgLeft!=NULL || mg.mg_pmgRight!=NULL;
++    CTString strFlags = "";
++    if (mg.mg_bHasText) {
++      const PIXaabbox2D &boxT = mg.mg_boxLastText;
++      const PIX pixTH = boxT.Size()(2);
++      if (pixTH<pixMinTextH) pixMinTextH = pixTH;
++      // clipped: text leaves the window
++      if (boxT.Min()(1)+MenuCanvasOffsetI()<0 || boxT.Max()(1)+MenuCanvasOffsetI()>pdpFull->GetWidth()
++       || boxT.Min()(2)+MenuCanvasOffsetJ()<0 || boxT.Max()(2)+MenuCanvasOffsetJ()>pdpFull->GetHeight()) {
++        strFlags += " CLIP"; ctClip++;
++      }
++      // misaligned: a selectable gadget whose text centre is outside its hit box
++      if (bSelectable && !(box>=boxT.Center())) {
++        strFlags += " MISALIGNED"; ctMisaligned++;
++      }
++      // overlap with the text of any later visible gadget
++      INDEX iOther = 0;
++      FOREACHINLIST( CMenuGadget, mg_lnNode, pgmCurrentMenu->gm_lhGadgets, itmo) {
++        iOther++;
++        if (iOther<=iGadget || !itmo->mg_bVisible || !itmo->mg_bHasText) continue;
++        PIXaabbox2D boxI = boxT;
++        boxI &= itmo->mg_boxLastText;
++        if (!boxI.IsEmpty() && boxI.Size()(1)>1 && boxI.Size()(2)>1) {
++          CTString strO; strO.PrintF(" OVERLAP#%d", iOther); strFlags += strO; ctOverlap++;
++        }
++      }
++      CPrintF("UIGADGET #%d sel=%d box=%d,%d,%d,%d text=%d,%d,%d,%d%s\n", iGadget, bSelectable,
++        box.Min()(1), box.Min()(2), box.Max()(1), box.Max()(2),
++        boxT.Min()(1), boxT.Min()(2), boxT.Max()(1), boxT.Max()(2), (const char*)strFlags);
++    } else {
++      CPrintF("UIGADGET #%d sel=%d box=%d,%d,%d,%d text=none\n", iGadget, bSelectable,
++        box.Min()(1), box.Min()(2), box.Max()(1), box.Max()(2));
++    }
++  }
++  CPrintF("UILAYOUT end menu=%s visible=%d overlap=%d clip=%d misaligned=%d mintext=%d\n", pgmCurrentMenu->gm_strName,
++    ctVisible, ctOverlap, ctClip, ctMisaligned, (pixMinTextH==100000) ? 0 : pixMinTextH);
++}
++
++// render mouse cursor if needed (pdp = full window; the cursor position is canvas-relative)
+ void RenderMouseCursor(CDrawPort *pdp)
+ {
+   // if mouse not used last
+@@ -2781,15 +2896,22 @@ void RenderMouseCursor(CDrawPort *pdp)
+     return;
+   }
+   _pGame->LCDSetDrawport(pdp);
+-  _pGame->LCDDrawPointer(_pixCursorPosI, _pixCursorPosJ);
++  _pGame->LCDDrawPointer(_pixCursorPosI+MenuCanvasOffsetI(), _pixCursorPosJ+MenuCanvasOffsetJ());
+ }
+ 
+ 
+ BOOL DoMenu( CDrawPort *pdp)
+ {
+   pdp->Unlock();
+-  CDrawPort dpMenu(pdp, TRUE);
+-  dpMenu.Lock();
++  // SSTRE (POC-87): dpFull covers the window (backgrounds, console lines, pointer);
++  // dpMenu is the aspect-safe canvas all gadgets are laid out on (= dpFull in legacy mode).
++  // The canvas is set up by SetAdjusters() on every display-mode change; recompute it here
++  // so that it always matches the current drawport.
++  CDrawPort dpFull(pdp, TRUE);
++  MenuComputeCanvas(dpFull.GetWidth(), dpFull.GetHeight());
++  CDrawPort dpMenu(&dpFull, PIXaabbox2D(PIX2D(MenuCanvasOffsetI(), MenuCanvasOffsetJ()),
++    PIX2D(MenuCanvasOffsetI()+MenuCanvasWidth(), MenuCanvasOffsetJ()+MenuCanvasHeight())));
++  dpFull.Lock();
+ 
+   MenuUpdateMouseFocus();
+ 
+@@ -2798,8 +2920,8 @@ BOOL DoMenu( CDrawPort *pdp)
+   _pGfx->GetCurrentDisplayMode(dmCurrent);
+   if (dmCurrent.IsFullScreen()) {
+     // clamp mouse pointer
+-    _pixCursorPosI = Clamp(_pixCursorPosI, (PIX)0, dpMenu.GetWidth());
+-    _pixCursorPosJ = Clamp(_pixCursorPosJ, (PIX)0, dpMenu.GetHeight());
++    _pixCursorPosI = Clamp(_pixCursorPosI, (PIX)0, MenuCanvasWidth());
++    _pixCursorPosJ = Clamp(_pixCursorPosJ, (PIX)0, MenuCanvasHeight());
+   // if in window
+   } else {
+     // use same mouse pointer as windows
+@@ -2836,17 +2958,25 @@ BOOL DoMenu( CDrawPort *pdp)
+     //UBYTE ubH3  = (INDEX)(tmNow*16.5f) & 255;
+     //UBYTE ubH4  = (INDEX)(tmNow*35.4f) & 255;
+ 
+-    // clear screen with background texture
++    // clear screen with background texture (whole window; tiled, never stretched)
+     _pGame->LCDPrepare(1.0f);
+-    _pGame->LCDSetDrawport(&dpMenu);
++    _pGame->LCDSetDrawport(&dpFull);
+     // do not allow game to show through
+-    dpMenu.Fill(C_BLACK|255);
++    dpFull.Fill(C_BLACK|255);
+     _pGame->LCDRenderClouds1();
+     _pGame->LCDRenderGrid();
+     _pGame->LCDRenderClouds2();
+-
++  }
++  // from here on the menu itself is drawn on the canvas
++  dpFull.Unlock();
++  dpMenu.Lock();
++  _pGame->LCDSetDrawport(&dpMenu);
++  if( bMenuActive)
++  {
+     FLOAT fScaleW = (FLOAT)pixW / 640.0f;
+     FLOAT fScaleH = (FLOAT)pixH / 480.0f;
++    // SSTRE: logos and thumbnails keep their aspect ratio on the responsive canvas
++    const FLOAT fLogoScaleW = (sam_iUILayout>0) ? fScaleH : fScaleW*dpMenu.dp_fWideAdjustment;
+     PIX   pixI0, pixJ0, pixI1, pixJ1;
+     // put logo(s) to main menu (if logos exist)
+     if( pgmCurrentMenu==&gmMainMenu)
+@@ -2856,9 +2986,14 @@ BOOL DoMenu( CDrawPort *pdp)
+         #define LOGOSIZE 50
+         const PIX pixLogoWidth  = (PIX) (LOGOSIZE * dpMenu.dp_fWideAdjustment);
+         const PIX pixLogoHeight = (PIX) (LOGOSIZE* td.GetHeight() / td.GetWidth());
+-        pixI0 = (PIX) ((640-pixLogoWidth -16)*fScaleW);
++        if (sam_iUILayout>0) {
++          pixI1 = (PIX) (pixW - 16*fScaleH);
++          pixI0 = (PIX) (pixI1 - LOGOSIZE*fLogoScaleW);
++        } else {
++          pixI0 = (PIX) ((640-pixLogoWidth -16)*fScaleW);
++          pixI1 = (PIX) (pixI0+ pixLogoWidth *fScaleW);
++        }
+         pixJ0 = (PIX) ((480-pixLogoHeight-16)*fScaleH);
+-        pixI1 = (PIX) (pixI0+ pixLogoWidth *fScaleW);
+         pixJ1 = (PIX) (pixJ0+ pixLogoHeight*fScaleH);
+         dpMenu.PutTexture( _ptoLogoODI, PIXaabbox2D( PIX2D( pixI0, pixJ0),PIX2D( pixI1, pixJ1)));
+         #undef LOGOSIZE
+@@ -2868,9 +3003,9 @@ BOOL DoMenu( CDrawPort *pdp)
+         #define LOGOSIZE 50
+         const PIX pixLogoWidth  = (PIX) (LOGOSIZE * dpMenu.dp_fWideAdjustment);
+         const PIX pixLogoHeight = (PIX) (LOGOSIZE* td.GetHeight() / td.GetWidth());
+-        pixI0 = (PIX) (12*fScaleW);
++        pixI0 = (PIX) (12*((sam_iUILayout>0) ? fScaleH : fScaleW));
+         pixJ0 = (PIX) ((480-pixLogoHeight-16)*fScaleH);
+-        pixI1 = (PIX) (pixI0+ pixLogoWidth *fScaleW);
++        pixI1 = (sam_iUILayout>0) ? (PIX) (pixI0+ LOGOSIZE*fLogoScaleW) : (PIX) (pixI0+ pixLogoWidth *fScaleW);
+         pixJ1 = (PIX) (pixJ0+ pixLogoHeight*fScaleH);
+         dpMenu.PutTexture( _ptoLogoCT, PIXaabbox2D( PIX2D( pixI0, pixJ0),PIX2D( pixI1, pixJ1)));
+         #undef LOGOSIZE
+@@ -2894,9 +3029,14 @@ BOOL DoMenu( CDrawPort *pdp)
+         const INDEX iSize = 95;
+         const PIX pixLogoWidth  = (PIX) (iSize * dpMenu.dp_fWideAdjustment);
+         const PIX pixLogoHeight = (PIX) (iSize * td.GetHeight() / td.GetWidth());
+-        pixI0 =  (PIX) ((640-pixLogoWidth - 35)*fScaleW);
++        if (sam_iUILayout>0) {
++          pixI1 = (PIX) (pixW - 35*fScaleH);
++          pixI0 = (PIX) (pixI1 - iSize*fLogoScaleW);
++        } else {
++          pixI0 =  (PIX) ((640-pixLogoWidth - 35)*fScaleW);
++          pixI1 = (PIX) (pixI0+ pixLogoWidth *fScaleW);
++        }
+         pixJ0 = (PIX) ((480-pixLogoHeight - 7)*fScaleH);
+-        pixI1 = (PIX) (pixI0+ pixLogoWidth *fScaleW);
+         pixJ1 = (PIX) (pixJ0+ pixLogoHeight*fScaleH);
+         dpMenu.PutTexture( _ptoLogoEAX, PIXaabbox2D( PIX2D( pixI0, pixJ0),PIX2D( pixI1, pixJ1)));
+       }
+@@ -2906,9 +3046,9 @@ BOOL DoMenu( CDrawPort *pdp)
+ #define THUMBH 96
+     // if there is a thumbnail
+     if( _bThumbnailOn) {
+-      const FLOAT fThumbScaleW = fScaleW * dpMenu.dp_fWideAdjustment;
+-      PIX pixOfs = (PIX) (8*fScaleW);
+-      pixI0 = (PIX) (8*fScaleW);
++      const FLOAT fThumbScaleW = fLogoScaleW;
++      PIX pixOfs = (PIX) (8*((sam_iUILayout>0) ? fScaleH : fScaleW));
++      pixI0 = (PIX) (8*((sam_iUILayout>0) ? fScaleH : fScaleW));
+       pixJ0 = (PIX) ((240-THUMBW/2)*fScaleH);
+       pixI1 = (PIX) (pixI0+ THUMBW*fThumbScaleW);
+       pixJ1 = (PIX) (pixJ0+ THUMBH*fScaleH);
+@@ -2943,13 +3083,16 @@ BOOL DoMenu( CDrawPort *pdp)
+       _pGame->MenuPostRenderMenu(pgmCurrentMenu->gm_pgmParentMenu->gm_strName);
+     }
+ 
+-    // gray it out
+-    dpMenu.Fill(C_BLACK|128);
++    // gray it out (whole window)
++    dpMenu.Unlock();
++    if (dpFull.Lock()) {
++      dpFull.Fill(C_BLACK|128);
++      dpFull.Unlock();
++    }
+ 
+     // clear popup box
+-    dpMenu.Unlock();
+     PIXaabbox2D box = FloatBoxToPixBox(&dpMenu, BoxPopup());
+-    CDrawPort dpPopup(pdp, box);
++    CDrawPort dpPopup(&dpMenu, box);
+     dpPopup.Lock();
+     _pGame->LCDSetDrawport(&dpPopup);
+     dpPopup.Fill(C_BLACK|255);
+@@ -2959,6 +3102,7 @@ BOOL DoMenu( CDrawPort *pdp)
+     _pGame->LCDScreenBox(_pGame->LCDGetColor(C_GREEN|255, "popup box"));
+     dpPopup.Unlock();
+     dpMenu.Lock();
++    _pGame->LCDSetDrawport(&dpMenu);
+   }
+ 
+   // no entity is under cursor initially
+@@ -2971,6 +3115,7 @@ BOOL DoMenu( CDrawPort *pdp)
+     // if gadget is visible
+     if( itmg->mg_bVisible) {
+       bStillInMenus = TRUE;
++      itmg->mg_bHasText = FALSE;
+       itmg->Render( &dpMenu);
+       if (FloatBoxToPixBox(&dpMenu, itmg->mg_boxOnScreen)>=PIX2D(_pixCursorPosI, _pixCursorPosJ)) {
+         _pmgUnderCursor = itmg;
+@@ -3019,11 +3164,19 @@ BOOL DoMenu( CDrawPort *pdp)
+       pixW*0.5f, pixH * _fGlobalTipAdjuster, _pGame->LCDGetColor(C_WHITE|255, "tool tip"));
+   }
+ 
+-  _pGame->ConsolePrintLastLines(&dpMenu);
+-
+-  RenderMouseCursor(&dpMenu);
++  if (sam_iUIDebugLayout>0) {
++    UIDebugDrawLayout(&dpMenu);
++    if (sam_iUIDebugLayout>=2) UIDebugLogLayout(&dpFull, &dpMenu);
++  }
+ 
++  // console lines and the pointer use the whole window
+   dpMenu.Unlock();
++  dpFull.Lock();
++  _pGame->ConsolePrintLastLines(&dpFull);
++
++  RenderMouseCursor(&dpFull);
++
++  dpFull.Unlock();
+   pdp->Lock();
+ 
+   return bStillInMenus;
+diff --git a/SamTFE/Sources/SeriousSam/Menu.h b/SamTFE/Sources/SeriousSam/Menu.h
+index fa6d671ac167e1e65cba16d9d774845e588693f9..5bbf211863cd45f42a27855349fa320052004dde 100644
+--- a/SamTFE/Sources/SeriousSam/Menu.h
++++ b/SamTFE/Sources/SeriousSam/Menu.h
+@@ -19,6 +19,16 @@ BOOL IsMenusInRoot(void);
+ void ChangeToMenu( class CGameMenu *pgmNew);
+ extern void PlayMenuSound(CSoundData *psd);
+ 
++// SSTRE: device-independent menu navigation (POC-88). Keyboard, mouse wheel and any
++// future controller input map onto these commands; they run the same code path as
++// the original keyboard handling (focus graph mg_pmgUp/Down/Left/Right per gadget).
++enum MenuNavCommand {
++  MNC_UP = 0, MNC_DOWN, MNC_LEFT, MNC_RIGHT,
++  MNC_ACCEPT, MNC_BACK, MNC_PAGEUP, MNC_PAGEDOWN,
++};
++void MenuNavigate(enum MenuNavCommand mnc);
++class CMenuGadget *MenuGetFocusedGadget(void);
++
+ #define KEYS_ON_SCREEN 14
+ #define LEVELS_ON_SCREEN 16
+ #define SERVERS_ON_SCREEN 15
+diff --git a/SamTFE/Sources/SeriousSam/MenuGadgets.cpp b/SamTFE/Sources/SeriousSam/MenuGadgets.cpp
+index 8d8c1e650805e96206fc25d6ea038f93c207ffb8..08b372f0066683516c01d7f74a03e11f55dbde2e 100644
+--- a/SamTFE/Sources/SeriousSam/MenuGadgets.cpp
++++ b/SamTFE/Sources/SeriousSam/MenuGadgets.cpp
+@@ -47,6 +47,23 @@ CMenuGadget::CMenuGadget( void)
+   mg_bLabel = FALSE;
+   mg_bFocused = FALSE;
+   mg_iInList = -1;    // not in list
++  mg_bHasText = FALSE;
++}
++
++extern INDEX sam_iUIDebugLayout;
++void UIRecordText(CMenuGadget *pmg, CDrawPort *pdp, const CTString &str, PIX pixX, PIX pixY, INDEX iAlign)
++{
++  if (sam_iUIDebugLayout<=0 || pmg==NULL || pdp->dp_FontData==NULL || str=="") return;
++  const PIX pixW = pdp->GetTextWidth(str);
++  const PIX pixH = (PIX)((pdp->dp_FontData->fd_pixCharHeight-1)*pdp->dp_fTextScaling);
++  const PIX pixX0 = (iAlign<0) ? pixX : ((iAlign>0) ? pixX-pixW : pixX-pixW/2);
++  PIXaabbox2D box(PIX2D(pixX0, pixY), PIX2D(pixX0+pixW, pixY+pixH));
++  if (pmg->mg_bHasText) {
++    pmg->mg_boxLastText |= box;
++  } else {
++    pmg->mg_boxLastText = box;
++    pmg->mg_bHasText = TRUE;
++  }
+ }
+ 
+ void CMenuGadget::OnActivate( void)
+@@ -151,6 +168,7 @@ void CMGTitle::Render( CDrawPort *pdp)
+   PIX pixJ = box.Min()(2);
+ 
+   pdp->PutTextC( mg_strText, pixI, pixJ, _pGame->LCDGetColor(C_WHITE|CT_OPAQUE, "title"));
++  UIRecordText(this, pdp, mg_strText, pixI, pixJ, 0);
+ }
+ 
+ CMGButton::CMGButton( void)
+@@ -273,6 +291,8 @@ void CMGButton::Render( CDrawPort *pdp)
+ 
+     pdp->PutTextR( mg_strLabel, pixIL, pixJ, col);
+     pdp->PutText( mg_strText, pixIR, pixJ, col);
++    UIRecordText(this, pdp, mg_strLabel, pixIL, pixJ, +1);
++    UIRecordText(this, pdp, mg_strText, pixIR, pixJ, -1);
+   } else {
+     CTString str = mg_strText;
+     if (pdp->dp_FontData->fd_bFixedWidth) {
+@@ -290,6 +310,9 @@ void CMGButton::Render( CDrawPort *pdp)
+          if( mg_iCenterI==-1) pdp->PutText(  str, box.Min()(1),    box.Min()(2), col);
+     else if( mg_iCenterI==+1) pdp->PutTextR( str, box.Max()(1),    box.Min()(2), col);
+     else                      pdp->PutTextC( str, box.Center()(1), box.Min()(2), col);
++         if( mg_iCenterI==-1) UIRecordText(this, pdp, str, box.Min()(1),    box.Min()(2), -1);
++    else if( mg_iCenterI==+1) UIRecordText(this, pdp, str, box.Max()(1),    box.Min()(2), +1);
++    else                      UIRecordText(this, pdp, str, box.Center()(1), box.Min()(2),  0);
+   }
+ 
+   // put cursor if editing
+@@ -599,6 +622,7 @@ void CMGArrow::Render( CDrawPort *pdp)
+   PIX pixI = box.Min()(1);
+   PIX pixJ = box.Min()(2);
+   pdp->PutText( str, pixI, pixJ, col);
++  UIRecordText(this, pdp, str, pixI, pixJ, -1);
+ }
+ 
+ void CMGArrow::OnActivate(void)
+@@ -778,9 +802,13 @@ void CMGTrigger::Render( CDrawPort *pdp)
+     if (mg_iCenterI==-1) {
+       pdp->PutText( mg_strLabel, box.Min()(1), pixJ, col);
+       pdp->PutTextR( strValue, box.Max()(1), pixJ, col);
++      UIRecordText(this, pdp, mg_strLabel, box.Min()(1), pixJ, -1);
++      UIRecordText(this, pdp, strValue, box.Max()(1), pixJ, +1);
+     } else {
+       pdp->PutTextR( mg_strLabel, pixIL, pixJ, col);
+       pdp->PutText( strValue, pixIR, pixJ, col);
++      UIRecordText(this, pdp, mg_strLabel, pixIL, pixJ, +1);
++      UIRecordText(this, pdp, strValue, pixIR, pixJ, -1);
+     }
+   } else {
+     CTString strLabel = mg_strLabel+": ";
+@@ -864,8 +892,8 @@ BOOL CMGSlider::OnKeyDown( int iVKey)
+ 
+ PIXaabbox2D CMGSlider::GetSliderBox(void)
+ {
+-  extern CDrawPort *pdp;
+-  PIXaabbox2D box = FloatBoxToPixBox(pdp, mg_boxOnScreen);
++  // SSTRE: the cursor is in menu-canvas coordinates, so the hit box must be too
++  PIXaabbox2D box = MenuFloatBoxToPixBox(mg_boxOnScreen);
+   PIX pixIR = (PIX) (box.Min()(1)+box.Size()(1)*0.55f);
+   PIX pixJ  = (PIX) (box.Min()(2));
+   PIX pixJSize  = (PIX) (box.Size()(2)*0.95f);
+@@ -891,6 +919,7 @@ void CMGSlider::Render( CDrawPort *pdp)
+ 
+   // print text left of slider
+   pdp->PutTextR( mg_strText, pixIL, pixJ, col);
++  UIRecordText(this, pdp, mg_strText, pixIL, pixJ, +1);
+ 
+   // draw box around slider
+   PIXaabbox2D aabbox( PIX2D(pixIR+1, pixJ), PIX2D(pixIR+pixISizeR-2, pixJ+pixJSize-2));
+@@ -927,8 +956,8 @@ void CMGLevelButton::OnSetFocus(void)
+ // return slider position on scren
+ PIXaabbox2D CMGVarButton::GetSliderBox(void)
+ { 
+-  extern CDrawPort *pdp;
+-  PIXaabbox2D box = FloatBoxToPixBox(pdp, mg_boxOnScreen);
++  // SSTRE: the cursor is in menu-canvas coordinates, so the hit box must be too
++  PIXaabbox2D box = MenuFloatBoxToPixBox(mg_boxOnScreen);
+   PIX pixIR = (PIX) (box.Min()(1)+box.Size()(1)*0.55f);
+   PIX pixJ  = (PIX) (box.Min()(2));
+   PIX pixISize = (PIX) (box.Size()(1)*0.13f);
+@@ -1030,6 +1059,7 @@ void CMGVarButton::Render( CDrawPort *pdp)
+     COLOR col = _pGame->LCDGetColor(C_WHITE|255, "separator");
+     CTString strText = mg_pvsVar->vs_strName;
+     pdp->PutTextC(strText, pixIC, pixJ, col);
++    UIRecordText(this, pdp, strText, pixIC, pixJ, 0);
+   }
+   else if (mg_pvsVar->Validate())
+   {
+@@ -1037,6 +1067,7 @@ void CMGVarButton::Render( CDrawPort *pdp)
+     if( mg_pvsVar->vs_strFilter!="") mg_bEnabled = _pShell->GetINDEX(mg_pvsVar->vs_strFilter);
+     COLOR col = GetCurrentColor();
+     pdp->PutTextR( mg_pvsVar->vs_strName, pixIL, pixJ, col);
++    UIRecordText(this, pdp, mg_pvsVar->vs_strName, pixIL, pixJ, +1);
+     // custom is by default
+     CTString strText = TRANS("Custom");
+     if( !mg_pvsVar->vs_bCustom)
+@@ -1066,6 +1097,7 @@ void CMGVarButton::Render( CDrawPort *pdp)
+     }
+     // write right text
+     pdp->PutText(strText, pixIR, pixJ, col);
++    UIRecordText(this, pdp, strText, pixIR, pixJ, -1);
+   }
+ }
+ 
+@@ -1932,4 +1964,6 @@ void CMGKeyDefinition::Render( CDrawPort *pdp)
+   COLOR col = GetCurrentColor();
+   pdp->PutTextR( mg_strLabel, pixIL, pixJ, col);
+   pdp->PutText( mg_strBinding, pixIR, pixJ, col);
++  UIRecordText(this, pdp, mg_strLabel, pixIL, pixJ, +1);
++  UIRecordText(this, pdp, mg_strBinding, pixIR, pixJ, -1);
+ }
+diff --git a/SamTFE/Sources/SeriousSam/MenuGadgets.h b/SamTFE/Sources/SeriousSam/MenuGadgets.h
+index 3583832908c0cea72ba1e6c27f15c2863d624f08..78c2cac49be34e5c917ebd3b239ba2a98075382b 100644
+--- a/SamTFE/Sources/SeriousSam/MenuGadgets.h
++++ b/SamTFE/Sources/SeriousSam/MenuGadgets.h
+@@ -21,6 +21,9 @@ public:
+   CMenuGadget *mg_pmgRight;
+   CMenuGadget *mg_pmgUp;
+   CMenuGadget *mg_pmgDown;
++  // SSTRE layout validation (sam_iUIDebugLayout): union of text drawn in the last frame
++  PIXaabbox2D mg_boxLastText;
++  BOOL mg_bHasText;
+ 
+   CMenuGadget( void);
+   // return TRUE if handled
+@@ -39,6 +42,9 @@ public:
+   virtual BOOL  IsSeparator(void) { return FALSE; };
+ };
+ 
++// SSTRE: remember the extent of a text drawn by a gadget (iAlign -1 left, 0 centre, +1 right)
++void UIRecordText(CMenuGadget *pmg, CDrawPort *pdp, const CTString &str, PIX pixX, PIX pixY, INDEX iAlign);
++
+ enum ButtonFontSize {
+   BFS_SMALL = 0,
+   BFS_MEDIUM = 1,
+diff --git a/SamTFE/Sources/SeriousSam/MenuPrinting.cpp b/SamTFE/Sources/SeriousSam/MenuPrinting.cpp
+index 5effe859b894bf12c64cd208004e012d6719156f..75b3bdc159c101d744557590fca8acfcbe1d9150 100644
+--- a/SamTFE/Sources/SeriousSam/MenuPrinting.cpp
++++ b/SamTFE/Sources/SeriousSam/MenuPrinting.cpp
+@@ -14,6 +14,63 @@ __extern FLOAT _fNoUpStartJ	= 0.24f;
+ __extern FLOAT _fNoDownStartJ	= 0.44f;
+ __extern FLOAT _fNoSizeJ		= 0.04f;
+ 
++// SSTRE responsive menu layout (POC-87, proposed ADR-0017).
++// The menu is laid out on a centred "canvas" whose aspect ratio is clamped to
++// [sam_fUIMinAspect, sam_fUIMaxAspect]; backgrounds still cover the whole window.
++// All gadget boxes stay in the original normalized [0,1] space of that canvas, so the
++// existing layout code and the per-aspect adjuster tables are reused unchanged.
++__extern INDEX sam_iUILayout      = 1;           // 0 = legacy (stretch over the whole window), 1 = aspect-safe canvas
++__extern FLOAT sam_fUIMaxAspect   = 16.0f/9.0f;  // widest canvas (wider windows get side margins)
++__extern FLOAT sam_fUIMinAspect   = 5.0f/4.0f;   // narrowest canvas (taller windows get top/bottom margins)
++__extern FLOAT sam_fUIScale       = 0.0f;        // fixed-pixel text (console): 0 = auto (integer steps of height/720), >0 = factor
++__extern INDEX sam_iUIDebugLayout = 0;           // 1 = draw hit boxes, 2 = also log layout and focus changes
++
++static PIX _pixMenuCanvasI0 = 0;
++static PIX _pixMenuCanvasJ0 = 0;
++static PIX _pixMenuCanvasW  = 640;
++static PIX _pixMenuCanvasH  = 480;
++
++PIXaabbox2D MenuComputeCanvas(PIX pixW, PIX pixH)
++{
++  PIX pixCW = pixW;
++  PIX pixCH = pixH;
++  if (sam_iUILayout>0 && pixW>0 && pixH>0) {
++    const FLOAT fMax = Clamp(sam_fUIMaxAspect, 1.0f, 8.0f);
++    const FLOAT fMin = Clamp(sam_fUIMinAspect, 0.5f, fMax);
++    if ((FLOAT)pixCW > pixCH*fMax) pixCW = (PIX)floor(pixCH*fMax+0.5f);
++    if ((FLOAT)pixCW < pixCH*fMin) pixCH = (PIX)floor(pixCW/fMin+0.5f);
++  }
++  _pixMenuCanvasI0 = (pixW-pixCW)/2;
++  _pixMenuCanvasJ0 = (pixH-pixCH)/2;
++  _pixMenuCanvasW  = ClampDn(pixCW, (PIX)1);
++  _pixMenuCanvasH  = ClampDn(pixCH, (PIX)1);
++  return PIXaabbox2D(PIX2D(_pixMenuCanvasI0, _pixMenuCanvasJ0),
++                     PIX2D(_pixMenuCanvasI0+_pixMenuCanvasW, _pixMenuCanvasJ0+_pixMenuCanvasH));
++}
++
++PIX MenuCanvasOffsetI(void) { return _pixMenuCanvasI0; }
++PIX MenuCanvasOffsetJ(void) { return _pixMenuCanvasJ0; }
++PIX MenuCanvasWidth(void)   { return _pixMenuCanvasW; }
++PIX MenuCanvasHeight(void)  { return _pixMenuCanvasH; }
++
++// same as FloatBoxToPixBox() on the menu canvas, usable outside of rendering (mouse hit tests)
++PIXaabbox2D MenuFloatBoxToPixBox(const FLOATaabbox2D &boxF)
++{
++  return PIXaabbox2D(
++    PIX2D(boxF.Min()(1)*_pixMenuCanvasW, boxF.Min()(2)*_pixMenuCanvasH),
++    PIX2D(boxF.Max()(1)*_pixMenuCanvasW, boxF.Max()(2)*_pixMenuCanvasH));
++}
++
++// scale for text that the original code draws at a fixed pixel size (console font)
++FLOAT UIFixedTextScale(PIX pixScreenH)
++{
++  if (sam_fUIScale>0.0f) {
++    return Clamp(sam_fUIScale, 0.5f, 6.0f);
++  }
++  // auto: integer steps keep the bitmap font crisp; 1.0 below 1440 lines (= legacy)
++  return Clamp((FLOAT)floor(pixScreenH/720.0f), 1.0f, 4.0f);
++}
++
+ #ifdef SAM_VERSION_FE105
+ #define _scaler_ 3.5
+ #else
+diff --git a/SamTFE/Sources/SeriousSam/MenuPrinting.h b/SamTFE/Sources/SeriousSam/MenuPrinting.h
+index c5a0f5abd7d9432abf3803f05bc3e5cdc34f925d..cc7ffe13716a45d832f1ba047c3d4c0d699728e5 100644
+--- a/SamTFE/Sources/SeriousSam/MenuPrinting.h
++++ b/SamTFE/Sources/SeriousSam/MenuPrinting.h
+@@ -44,6 +44,15 @@ void SetFontBig(CDrawPort *pdp);
+ void SetFontMedium(CDrawPort *pdp);
+ void SetFontSmall(CDrawPort *pdp);
+ 
++// SSTRE responsive menu layout (POC-87)
++PIXaabbox2D MenuComputeCanvas(PIX pixW, PIX pixH);
++PIX MenuCanvasOffsetI(void);
++PIX MenuCanvasOffsetJ(void);
++PIX MenuCanvasWidth(void);
++PIX MenuCanvasHeight(void);
++PIXaabbox2D MenuFloatBoxToPixBox(const FLOATaabbox2D &boxF);
++FLOAT UIFixedTextScale(PIX pixScreenH);
++
+ 
+ #endif  /* include-once check. */
+ 
+diff --git a/SamTFE/Sources/SeriousSam/SeriousSam.cpp b/SamTFE/Sources/SeriousSam/SeriousSam.cpp
+index bc241240ddc9c0248d64a00030237bc78e0230f2..1e40e6b7488da6a59fc1ebfd5f341d42cbb8c68d 100644
+--- a/SamTFE/Sources/SeriousSam/SeriousSam.cpp
++++ b/SamTFE/Sources/SeriousSam/SeriousSam.cpp
+@@ -48,6 +48,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include "LCDDrawing.h"
+ #include "CmdLine.h"
+ #include "Credits.h"
++#include "MenuPrinting.h"
+ 
+ 
+ CGame *_pGame = NULL;
+@@ -99,6 +100,11 @@ static INDEX sam_iMaxFPSActive   = 500;
+ static INDEX sam_iMaxFPSInactive = 10;
+ static INDEX sam_bPauseOnMinimize = TRUE; // auto-pause when window has been minimized
+ __extern INDEX sam_bWideScreen = FALSE;
++extern INDEX sam_iUILayout;
++extern FLOAT sam_fUIMaxAspect;
++extern FLOAT sam_fUIMinAspect;
++extern FLOAT sam_fUIScale;
++extern INDEX sam_iUIDebugLayout;
+ __extern FLOAT sam_fPlayerOffset = 0.0f;
+ 
+ // display mode settings
+@@ -570,118 +576,101 @@ static void atexit_sdlquit(void) { static bool firsttime = true; if (firsttime)
+ #endif
+ 
+ //#### SetAdjusters()
++// Per-aspect layout constants (values unchanged from the original table).
++// Buckets: 0 = 4:3, 1 = 5:4, 2 = 16:9, 3 = 16:10, 4 = 21:9.
++struct MenuAdjusterSet {
++  FLOAT fBigSizeJ, fMediumSizeJ, fBigStartJ, fNoUpStartJ, fNoDownStartJ;
++  FLOAT fTop, fList, fTip, fInfo, fProfile, fOptions, fMod, fButton, fProfileFOV, fPlayerProfile;
++};
++struct GameAdjusterSet {
++  FLOAT fWeaponFOV, fPlayerFOV, fArmorHeight, fFragScorerHeight;
++};
++static const MenuAdjusterSet _amasMenu[5] = {
++  { 0.050f, 0.03f, 0.40f, 0.25f, 0.44f,  0.12f, 0.55f, 0.90f, 0.80f, 0.75f, 0.45f, 0.55f, 1.20f, 33.0f, 0.38f },
++  { 0.050f, 0.03f, 0.40f, 0.25f, 0.44f,  0.12f, 0.55f, 0.90f, 0.80f, 0.75f, 0.45f, 0.55f, 1.20f, 33.0f, 0.38f },
++  { 0.060f, 0.04f, 0.40f, 0.25f, 0.44f,  0.15f, 0.45f, 0.90f, 0.80f, 0.60f, 0.45f, 0.65f, 1.20f, 35.0f, 0.35f },
++  { 0.050f, 0.03f, 0.40f, 0.25f, 0.44f,  0.15f, 0.45f, 0.90f, 0.80f, 0.60f, 0.45f, 0.55f, 1.20f, 35.0f, 0.32f },
++  { 0.076f, 0.04f, 0.25f, 0.25f, 0.25f,  0.19f, 0.75f, 0.90f, 0.90f, 0.70f, 0.75f, 1.05f, 1.00f, 45.0f, 0.10f },
++};
++static const GameAdjusterSet _agasGame[5] = {
++  { 1.00f, 1.00f, 0.700f, 0.75f },
++  { 1.00f, 1.00f, 0.700f, 0.75f },
++  { 1.25f, 1.15f, 0.835f, 1.50f },
++  { 1.15f, 1.10f, 0.780f, 1.17f },
++  { 1.55f, 1.35f, 1.000f, 2.35f },
++};
++
++// original bucket selection: exact ratio windows, -1 = no match (values are left unchanged)
++static INDEX AdjusterBucketLegacy(FLOAT ratio)
++{
++  if (ratio >= 1.32f && ratio <= 1.34f) return 0;
++  if (ratio >= 1.2f  && ratio <= 1.26f) return 1;
++  if (ratio >= 1.76f && ratio <= 1.78f) return 2;
++  if (ratio >= 1.5f  && ratio <= 1.70f) return 3;
++  if (ratio >= 2.32f && ratio <= 2.34f) return 4;
++  return -1;
++}
++
++// continuous selection for the responsive menu canvas: every ratio maps to its nearest bucket
++static INDEX AdjusterBucketContinuous(FLOAT ratio)
++{
++  if (ratio < 1.29f) return 1;
++  if (ratio < 1.42f) return 0;
++  if (ratio < 1.72f) return 3;
++  if (ratio < 2.05f) return 2;
++  return 4;
++}
++
+ void SetAdjusters()
+ {
+-	if (pdp == NULL) return;
+-	float ratio = (float)pdp->GetWidth() / (float)pdp->GetHeight();
+- 	if (ratio >= 1.32f && ratio <= 1.34f) 		//4:3
+- 	{
+-		_fBigSizeJ					= 0.050f;
+-		_fMediumSizeJ 				= 0.03f;	//medium font row size
+- 		_fBigStartJ					= 0.40f;	//Position of the contents below large font title
+-		_fNoUpStartJ				= 0.25f;	//Postiion of contents without large font title
+-		_fNoDownStartJ				= 0.44f;
+-		_fGlobalTopAdjuster 		= 0.12f;
+-		_fGlobalListAdjuster 		= 0.55f;
+-		_fGlobalTipAdjuster 		= 0.90f;
+-		_fGlobalInfoAdjuster 		= 0.80f;
+-		_fGlobalProfileAdjuster 	= 0.75f;
+-		_fGlobalOptionsAdjuster 	= 0.45f;
+-		_fGlobalModAdjuster 		= 0.55f;
+-		_fGlobalButtonAdjuster  	= 1.20f;		//Menu items and buttons offset
+-		_fWeaponFOVAdjuster			= 1.0f;		//Field of View for weapon
+-		_fPlayerFOVAdjuster			= 1.0f;		//Field of View for player
+-		_fGlobalProfileFOVAdjuster	= 33.0f;
+-		_fArmorHeightAdjuster		= 0.7f;
+-		_fFragScorerHeightAdjuster	= 0.75f;
+-        _fMenuPlayerProfileAdjuster = 0.38f;
+-	}else if (ratio >= 1.2f && ratio <= 1.26f) 		//5:4
+- 	{
+-		_fBigSizeJ					= 0.050f;
+-		_fMediumSizeJ 				= 0.03f;	//medium font row size
+- 		_fBigStartJ					= 0.40f;	//Position of the contents below large font title
+-		_fNoUpStartJ				= 0.25f;	//Postiion of contents without large font title
+-		_fNoDownStartJ				= 0.44f;
+-		_fGlobalTopAdjuster 		= 0.12f;
+-		_fGlobalListAdjuster 		= 0.55f;
+-		_fGlobalTipAdjuster 		= 0.90f;
+-		_fGlobalInfoAdjuster 		= 0.80f;
+-		_fGlobalProfileAdjuster 	= 0.75f;
+-		_fGlobalOptionsAdjuster 	= 0.45f;
+-		_fGlobalModAdjuster 		= 0.55f;
+-		_fGlobalButtonAdjuster  	= 1.20f;		//Menu items and buttons offset
+-		_fWeaponFOVAdjuster			= 1.0f;		//Field of View for weapon
+-		_fPlayerFOVAdjuster			= 1.0f;		//Field of View for player
+-		_fGlobalProfileFOVAdjuster	= 33.0f;
+-		_fArmorHeightAdjuster		= 0.7f;
+-		_fFragScorerHeightAdjuster	= 0.75f;
+-        _fMenuPlayerProfileAdjuster = 0.38f;
+- 	}else if (ratio >= 1.76f && ratio <= 1.78f) 	//16:9
+- 	{
+-		_fBigSizeJ					= 0.060f;
+-		_fMediumSizeJ 				= 0.04f;	//medium font row size
+- 		_fBigStartJ					= 0.40f;	//Position of the contents below large font title
+-		_fNoUpStartJ				= 0.25f;	//Postiion of contents without large font title
+-		_fNoDownStartJ				= 0.44f;
+-		_fGlobalTopAdjuster 		= 0.15f;
+-		_fGlobalListAdjuster 		= 0.45f;
+-		_fGlobalTipAdjuster 		= 0.90f;
+-		_fGlobalInfoAdjuster 		= 0.80f;
+-		_fGlobalProfileAdjuster 	= 0.60f;
+-		_fGlobalOptionsAdjuster 	= 0.45f;
+-		_fGlobalModAdjuster 		= 0.65f;
+-		_fGlobalButtonAdjuster  	= 1.20f;
+-		_fWeaponFOVAdjuster			= 1.25f;	//Field of View for weapon
+-		_fPlayerFOVAdjuster			= 1.15f;		//Field of View for player
+-		_fArmorHeightAdjuster		= 0.835f;
+-		_fFragScorerHeightAdjuster	= 1.5f;
+-		_fGlobalProfileFOVAdjuster	= 35.0f;
+-        _fMenuPlayerProfileAdjuster = 0.35f;
+- 	}else if (ratio >= 1.5 && ratio <= 1.70) 	//16:10
+- 	{
+-		_fBigSizeJ					= 0.050f;
+-		_fMediumSizeJ 				= 0.03f;	//medium font row size
+- 		_fBigStartJ					= 0.40f;	//Position of the contents below large font title
+-		_fNoUpStartJ				= 0.25f;	//Postiion of contents without large font title
+-		_fNoDownStartJ				= 0.44f;
+-		_fGlobalTopAdjuster 		= 0.15f;
+-		_fGlobalListAdjuster 		= 0.45f;
+-		_fGlobalTipAdjuster 		= 0.90f;
+-		_fGlobalInfoAdjuster 		= 0.80f;
+-		_fGlobalProfileAdjuster 	= 0.60f;
+-		_fGlobalOptionsAdjuster 	= 0.45f;
+-		_fGlobalModAdjuster 		= 0.55f;
+-		_fGlobalButtonAdjuster  	= 1.20f;
+-		_fWeaponFOVAdjuster			= 1.15f;	//Field of View for weapon
+-		_fPlayerFOVAdjuster			= 1.10f;		//Field of View for player
+-		_fGlobalProfileFOVAdjuster	= 35.0f;
+-		_fArmorHeightAdjuster		= 0.78f;
+-		_fFragScorerHeightAdjuster	= 1.17f;
+-        _fMenuPlayerProfileAdjuster = 0.32f;
+- 	}else if (ratio >= 2.32 && ratio <= 2.34) 	//21:9
+- 	{
+-		_fBigSizeJ					= 0.076f;
+-		_fMediumSizeJ 				= 0.04f;	//medium font row size
+- 		_fBigStartJ					= 0.25f;	//Position of the contents below large font title
+-		_fNoUpStartJ				= 0.25f;	//Postiion of contents without large font title
+-		_fNoDownStartJ				= 0.25f;
+-		_fGlobalTopAdjuster 		= 0.19f;
+-		_fGlobalListAdjuster 		= 0.75f;
+-		_fGlobalTipAdjuster 		= 0.90f;
+-		_fGlobalInfoAdjuster 		= 0.90f;
+-		_fGlobalProfileAdjuster 	= 0.70f;
+-		_fGlobalOptionsAdjuster 	= 0.75f;
+-		_fGlobalModAdjuster 		= 1.05f;
+-		_fGlobalButtonAdjuster  	= 1.0f;
+-		_fWeaponFOVAdjuster			= 1.55f;	//Field of View for weapon
+-		_fPlayerFOVAdjuster			= 1.35f;		//Field of View for player
+-		_fGlobalProfileFOVAdjuster	= 45.0f;
+-		_fArmorHeightAdjuster	    = 1.0f;
+-		_fFragScorerHeightAdjuster	= 2.35f;
+-        _fMenuPlayerProfileAdjuster = 0.1f;
+-	}
++  if (pdp == NULL) return;
++  const FLOAT ratio = (float)pdp->GetWidth() / (float)pdp->GetHeight();
++
++  // game view / HUD adjusters: original behaviour (full drawport ratio)
++  const INDEX iGame = AdjusterBucketLegacy(ratio);
++  if (iGame>=0) {
++    const GameAdjusterSet &gas = _agasGame[iGame];
++    _fWeaponFOVAdjuster        = gas.fWeaponFOV;
++    _fPlayerFOVAdjuster        = gas.fPlayerFOV;
++    _fArmorHeightAdjuster      = gas.fArmorHeight;
++    _fFragScorerHeightAdjuster = gas.fFragScorerHeight;
++  }
++
++  // menu adjusters: ratio of the menu canvas (= full drawport in legacy mode)
++  INDEX iMenu = -1;
++  if (sam_iUILayout>0) {
++    PIXaabbox2D boxCanvas = MenuComputeCanvas(pdp->GetWidth(), pdp->GetHeight());
++    const FLOAT fCanvasRatio = (FLOAT)boxCanvas.Size()(1) / (FLOAT)boxCanvas.Size()(2);
++    iMenu = AdjusterBucketContinuous(fCanvasRatio);
++  } else {
++    MenuComputeCanvas(pdp->GetWidth(), pdp->GetHeight());
++    iMenu = AdjusterBucketLegacy(ratio);
++  }
++  if (iMenu>=0) {
++    const MenuAdjusterSet &mas = _amasMenu[iMenu];
++    _fBigSizeJ                  = mas.fBigSizeJ;
++    _fMediumSizeJ               = mas.fMediumSizeJ;
++    _fBigStartJ                 = mas.fBigStartJ;
++    _fNoUpStartJ                = mas.fNoUpStartJ;
++    _fNoDownStartJ              = mas.fNoDownStartJ;
++    _fGlobalTopAdjuster         = mas.fTop;
++    _fGlobalListAdjuster        = mas.fList;
++    _fGlobalTipAdjuster         = mas.fTip;
++    _fGlobalInfoAdjuster        = mas.fInfo;
++    _fGlobalProfileAdjuster     = mas.fProfile;
++    _fGlobalOptionsAdjuster     = mas.fOptions;
++    _fGlobalModAdjuster         = mas.fMod;
++    _fGlobalButtonAdjuster      = mas.fButton;
++    _fGlobalProfileFOVAdjuster  = mas.fProfileFOV;
++    _fMenuPlayerProfileAdjuster = mas.fPlayerProfile;
++  }
++  if (sam_iUIDebugLayout>=2) {
++    CPrintF("UILAYOUT adjusters: window %dx%d ratio %.3f, layout %d, canvas %dx%d at (%d,%d), menu bucket %d, game bucket %d\n",
++      pdp->GetWidth(), pdp->GetHeight(), ratio, sam_iUILayout, MenuCanvasWidth(), MenuCanvasHeight(),
++      MenuCanvasOffsetI(), MenuCanvasOffsetJ(), iMenu, iGame);
++  }
+ 
+-  	ReInitializeMenus();
++  ReInitializeMenus();
+ }
+ //##### SetAdjusters() end
+ 
+@@ -761,6 +750,11 @@ BOOL Init( HINSTANCE hInstance, int nCmdShow, CTString strCmdLine)
+   _pShell->DeclareSymbol("persistent INDEX sam_bFirstStarted;", (void *) &sam_bFirstStarted);
+   _pShell->DeclareSymbol("persistent INDEX sam_bAutoAdjustAudio;", (void *) &sam_bAutoAdjustAudio);
+   _pShell->DeclareSymbol("persistent user INDEX sam_bWideScreen;", (void *) &sam_bWideScreen);
++  _pShell->DeclareSymbol("persistent user INDEX sam_iUILayout;",      (void *) &sam_iUILayout);
++  _pShell->DeclareSymbol("persistent user FLOAT sam_fUIMaxAspect;",   (void *) &sam_fUIMaxAspect);
++  _pShell->DeclareSymbol("persistent user FLOAT sam_fUIMinAspect;",   (void *) &sam_fUIMinAspect);
++  _pShell->DeclareSymbol("persistent user FLOAT sam_fUIScale;",       (void *) &sam_fUIScale);
++  _pShell->DeclareSymbol("user INDEX sam_iUIDebugLayout;",            (void *) &sam_iUIDebugLayout);
+   _pShell->DeclareSymbol("persistent user FLOAT sam_fPlayerOffset;", (void *) &sam_fPlayerOffset);
+   _pShell->DeclareSymbol("persistent user INDEX sam_bAutoPlayDemos;", (void *) &sam_bAutoPlayDemos);
+   _pShell->DeclareSymbol("persistent user INDEX sam_iMaxFPSActive;",   (void *) &sam_iMaxFPSActive);
+diff --git a/SamTSE/Sources/GameMP/Console.cpp b/SamTSE/Sources/GameMP/Console.cpp
+index 4b3373cafe2298a0c389e7c0e559811ad3481bd3..9d8a707d4afac711a743e71c2fdf6a723ae905ff 100644
+--- a/SamTSE/Sources/GameMP/Console.cpp
++++ b/SamTSE/Sources/GameMP/Console.cpp
+@@ -38,6 +38,14 @@ static INDEX ctConsoleLinesOnScreen;
+ static INDEX con_iFirstLine = 1;
+ extern FLOAT con_fHeightFactor;
+ extern FLOAT con_tmLastLines;
++extern FLOAT con_fTextScale;
++
++// SSTRE (POC-87): console text scale for the given drawport height
++static FLOAT ConsoleTextScale(PIX pixHeight)
++{
++  if (con_fTextScale>0.0f) return Clamp(con_fTextScale, 0.5f, 6.0f);
++  return Clamp((FLOAT)floor(pixHeight/720.0f), 1.0f, 4.0f);
++}
+ 
+ // find a line with given number in a multi-line string counting from end of string
+ BOOL GetLineCountBackward(const char *pchrStringStart, const char *pchrStringEnd, 
+@@ -161,7 +169,8 @@ void CGame::ConsoleRender(CDrawPort *pdp)
+   #endif
+   INDEX iBackwardLine = con_iFirstLine;
+   if( iBackwardLine>1) Swap( colLight, colDark);
+-  PIX pixLineSpacing = _pfdConsoleFont->fd_pixCharHeight + _pfdConsoleFont->fd_pixLineSpacing;
++  const FLOAT fTextScale = ConsoleTextScale(pdp->GetHeight());
++  PIX pixLineSpacing = (PIX)((_pfdConsoleFont->fd_pixCharHeight + _pfdConsoleFont->fd_pixLineSpacing)*fTextScale);
+ 
+   LCDRenderCloudsForComp();
+   //LCDRenderGrid();
+@@ -176,8 +185,9 @@ void CGame::ConsoleRender(CDrawPort *pdp)
+ 
+   // setup font
+   PIX pixTextX = (PIX)(dpConsole.GetWidth()*0.01f);
+-  PIX pixYLine = dpConsole.GetHeight()-14;
++  PIX pixYLine = dpConsole.GetHeight()-(PIX)(14*fTextScale);
+   dpConsole.SetFont( _pfdConsoleFont);
++  dpConsole.SetTextScaling( fTextScale);
+ 
+   // print editing line of text
+   dpConsole.SetTextMode(-1);
+@@ -197,7 +207,7 @@ void CGame::ConsoleRender(CDrawPort *pdp)
+     FLOAT fTextScalingX = dpConsole.dp_fTextScaling * dpConsole.dp_fTextAspect;
+     PIX pixCellSize = (PIX) (_pfdConsoleFont->fd_pixCharWidth * fTextScalingX + dpConsole.dp_pixTextCharSpacing);
+     PIX pixCursorX  = pixTextX + (iCursorPos+strlen(strPrompt))*pixCellSize;
+-    dpConsole.PutText( strCursor, pixCursorX, pixYLine+2, colDark);
++    dpConsole.PutText( strCursor, pixCursorX, pixYLine+(PIX)(2*fTextScale), colDark);
+   }
+ 
+   // render previous outputs
+@@ -228,7 +238,12 @@ void CGame::ConsolePrintLastLines(CDrawPort *pdp)
+   // setup font
+   _pfdConsoleFont->SetFixedWidth();
+   pdp->SetFont( _pfdConsoleFont);
+-  PIX pixCharHeight = _pfdConsoleFont->GetHeight() -1;
++  const FLOAT fOldScaling = pdp->dp_fTextScaling;
++  const FLOAT fOldAspect  = pdp->dp_fTextAspect;
++  const FLOAT fTextScale  = ConsoleTextScale(pdp->GetHeight());
++  pdp->SetTextScaling( fTextScale);
++  pdp->SetTextAspect( 1.0f);
++  PIX pixCharHeight = (PIX)((_pfdConsoleFont->GetHeight() -1)*fTextScale);
+   // put some filter underneath for easier reading
+   pdp->Fill( 0, 0, pdp->GetWidth(), pixCharHeight*ctLines, C_BLACK|128);
+   // for each line
+@@ -240,6 +255,8 @@ void CGame::ConsolePrintLastLines(CDrawPort *pdp)
+     pdp->PutText( strLine, 0, pixCharHeight*(ctLines-iLine-1), SE_COL_BLUE_LIGHT|255);
+     #endif
+   }
++  pdp->SetTextScaling( fOldScaling);
++  pdp->SetTextAspect( fOldAspect);
+ }
+ 
+ 
+diff --git a/SamTSE/Sources/GameMP/Game.cpp b/SamTSE/Sources/GameMP/Game.cpp
+index ce00d6e8ba5d8f7fc002cbe18e8083c041c1e6c2..a784280a6845d6f8443fcb8122ac23d4bdd99caa 100644
+--- a/SamTSE/Sources/GameMP/Game.cpp
++++ b/SamTSE/Sources/GameMP/Game.cpp
+@@ -38,6 +38,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ 
+ FLOAT con_fHeightFactor = 0.5f;
+ FLOAT con_tmLastLines   = 5.0f;
++// SSTRE (POC-87): scale of the fixed-pixel console font; 0 = auto (integer steps of height/720, 1.0 below 1440 lines)
++FLOAT con_fTextScale    = 0.0f;
+ INDEX con_bTalk = 0;
+ CTimerValue _tvMenuQuickSave((__int64) 0);
+ 
+@@ -1077,6 +1079,7 @@ void CGame::InitInternal( void)
+ 
+   _pShell->DeclareSymbol("persistent user FLOAT con_fHeightFactor;", (void *)&con_fHeightFactor);
+   _pShell->DeclareSymbol("persistent user FLOAT con_tmLastLines;",   (void *)&con_tmLastLines);
++  _pShell->DeclareSymbol("persistent user FLOAT con_fTextScale;",    (void *)&con_fTextScale);
+   _pShell->DeclareSymbol("user INDEX con_bTalk;", (void *)&con_bTalk);
+   _pShell->DeclareSymbol("user void ReportDemoProfile(void);", (void *)&ReportDemoProfile);
+   _pShell->DeclareSymbol("user void DumpDemoProfile(void);",   (void *)&DumpDemoProfile);
+diff --git a/SamTSE/Sources/SeriousSam/Menu.cpp b/SamTSE/Sources/SeriousSam/Menu.cpp
+index 03c008d9f65ee5dc4f119a57c53aecc8e8eca446..ed66e29e179a7ab56f527368341c970b6b3ea61b 100644
+--- a/SamTSE/Sources/SeriousSam/Menu.cpp
++++ b/SamTSE/Sources/SeriousSam/Menu.cpp
+@@ -2684,6 +2684,9 @@ void MenuUpdateMouseFocus(void)
+     const PIX pixHeight = pdp->GetHeight();
+     pt.y -= (LONG) ((pixHeight/0.75f-pixHeight)/2);
+   }
++  // SSTRE: gadget boxes live on the (possibly centred) menu canvas
++  pt.x -= MenuCanvasOffsetI();
++  pt.y -= MenuCanvasOffsetJ();
+   _pixCursorPosI += pt.x-_pixCursorExternPosI;
+   _pixCursorPosJ  = _pixCursorExternPosJ;
+   _pixCursorExternPosI = pt.x;
+@@ -2772,7 +2775,119 @@ void SetMenuLerping(void)
+ }
+ 
+ 
+-// render mouse cursor if needed
++// SSTRE (POC-88): focused gadget of the current menu, or NULL
++CMenuGadget *MenuGetFocusedGadget(void)
++{
++  if (pgmCurrentMenu==NULL) return NULL;
++  FOREACHINLIST( CMenuGadget, mg_lnNode, pgmCurrentMenu->gm_lhGadgets, itmg) {
++    if( itmg->mg_bFocused) return &itmg.Current();
++  }
++  return NULL;
++}
++
++// SSTRE (POC-88): device-independent navigation; same path as the keyboard
++void MenuNavigate(enum MenuNavCommand mnc)
++{
++  static const int aiVKeys[] = { VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_PRIOR, VK_NEXT };
++  if ((INDEX)mnc<0 || (INDEX)mnc>=(INDEX)ARRAYCOUNT(aiVKeys)) return;
++  MenuOnKeyDown(aiVKeys[mnc]);
++}
++
++extern INDEX sam_iUIDebugLayout;
++extern INDEX sam_iUILayout;
++
++// SSTRE layout validation: outline the canvas, hit boxes and drawn text of the current menu
++static void UIDebugDrawLayout(CDrawPort *pdpCanvas)
++{
++  _pGame->LCDSetDrawport(pdpCanvas);
++  _pGame->LCDDrawBox(0, -1, PIXaabbox2D(PIX2D(1,1), PIX2D(pdpCanvas->GetWidth()-1, pdpCanvas->GetHeight()-1)), C_YELLOW|255);
++  FOREACHINLIST( CMenuGadget, mg_lnNode, pgmCurrentMenu->gm_lhGadgets, itmg) {
++    if (!itmg->mg_bVisible) continue;
++    PIXaabbox2D box = FloatBoxToPixBox(pdpCanvas, itmg->mg_boxOnScreen);
++    _pGame->LCDDrawBox(0, -1, box, (itmg->mg_bFocused ? C_RED : C_MAGENTA)|192);
++    if (itmg->mg_bHasText) {
++      _pGame->LCDDrawBox(0, -1, itmg->mg_boxLastText, C_CYAN|160);
++    }
++  }
++}
++
++// SSTRE layout validation: one log block per (menu, window size) and one line per focus change
++static void UIDebugLogLayout(CDrawPort *pdpFull, CDrawPort *pdpCanvas)
++{
++  static const CGameMenu *pgmLast = NULL;
++  static PIX pixLastW = -1, pixLastH = -1;
++  static INDEX ctFramesSame = 0;
++  static const CMenuGadget *pmgLastFocus = NULL;
++  const CMenuGadget *pmgFocus = MenuGetFocusedGadget();
++  if (pmgFocus!=pmgLastFocus) {
++    pmgLastFocus = pmgFocus;
++    if (pmgFocus!=NULL) {
++      PIXaabbox2D box = FloatBoxToPixBox(pdpCanvas, pmgFocus->mg_boxOnScreen);
++      CPrintF("UIFOCUS menu=%s box=%d,%d,%d,%d\n", pgmCurrentMenu->gm_strName,
++        box.Min()(1), box.Min()(2), box.Max()(1), box.Max()(2));
++    }
++  }
++  // log once the menu has been stable for a few frames (lists filled, gadgets appeared)
++  if (pgmLast!=pgmCurrentMenu || pixLastW!=pdpFull->GetWidth() || pixLastH!=pdpFull->GetHeight()) {
++    pgmLast = pgmCurrentMenu; pixLastW = pdpFull->GetWidth(); pixLastH = pdpFull->GetHeight();
++    ctFramesSame = 0;
++    return;
++  }
++  if (++ctFramesSame!=10) return;
++
++  const PIX pixCW = pdpCanvas->GetWidth();
++  const PIX pixCH = pdpCanvas->GetHeight();
++  CPrintF("UILAYOUT begin menu=%s window=%dx%d layout=%d canvas=%d,%d,%d,%d\n", pgmCurrentMenu->gm_strName,
++    pdpFull->GetWidth(), pdpFull->GetHeight(), sam_iUILayout,
++    MenuCanvasOffsetI(), MenuCanvasOffsetJ(), pixCW, pixCH);
++  INDEX iGadget = 0;
++  INDEX ctOverlap = 0, ctClip = 0, ctMisaligned = 0, ctVisible = 0;
++  PIX pixMinTextH = 100000;
++  FOREACHINLIST( CMenuGadget, mg_lnNode, pgmCurrentMenu->gm_lhGadgets, itmg) {
++    CMenuGadget &mg = *itmg;
++    iGadget++;
++    if (!mg.mg_bVisible) continue;
++    ctVisible++;
++    PIXaabbox2D box = FloatBoxToPixBox(pdpCanvas, mg.mg_boxOnScreen);
++    BOOL bSelectable = mg.mg_pmgUp!=NULL || mg.mg_pmgDown!=NULL || mg.mg_pmgLeft!=NULL || mg.mg_pmgRight!=NULL;
++    CTString strFlags = "";
++    if (mg.mg_bHasText) {
++      const PIXaabbox2D &boxT = mg.mg_boxLastText;
++      const PIX pixTH = boxT.Size()(2);
++      if (pixTH<pixMinTextH) pixMinTextH = pixTH;
++      // clipped: text leaves the window
++      if (boxT.Min()(1)+MenuCanvasOffsetI()<0 || boxT.Max()(1)+MenuCanvasOffsetI()>pdpFull->GetWidth()
++       || boxT.Min()(2)+MenuCanvasOffsetJ()<0 || boxT.Max()(2)+MenuCanvasOffsetJ()>pdpFull->GetHeight()) {
++        strFlags += " CLIP"; ctClip++;
++      }
++      // misaligned: a selectable gadget whose text centre is outside its hit box
++      if (bSelectable && !(box>=boxT.Center())) {
++        strFlags += " MISALIGNED"; ctMisaligned++;
++      }
++      // overlap with the text of any later visible gadget
++      INDEX iOther = 0;
++      FOREACHINLIST( CMenuGadget, mg_lnNode, pgmCurrentMenu->gm_lhGadgets, itmo) {
++        iOther++;
++        if (iOther<=iGadget || !itmo->mg_bVisible || !itmo->mg_bHasText) continue;
++        PIXaabbox2D boxI = boxT;
++        boxI &= itmo->mg_boxLastText;
++        if (!boxI.IsEmpty() && boxI.Size()(1)>1 && boxI.Size()(2)>1) {
++          CTString strO; strO.PrintF(" OVERLAP#%d", iOther); strFlags += strO; ctOverlap++;
++        }
++      }
++      CPrintF("UIGADGET #%d sel=%d box=%d,%d,%d,%d text=%d,%d,%d,%d%s\n", iGadget, bSelectable,
++        box.Min()(1), box.Min()(2), box.Max()(1), box.Max()(2),
++        boxT.Min()(1), boxT.Min()(2), boxT.Max()(1), boxT.Max()(2), (const char*)strFlags);
++    } else {
++      CPrintF("UIGADGET #%d sel=%d box=%d,%d,%d,%d text=none\n", iGadget, bSelectable,
++        box.Min()(1), box.Min()(2), box.Max()(1), box.Max()(2));
++    }
++  }
++  CPrintF("UILAYOUT end menu=%s visible=%d overlap=%d clip=%d misaligned=%d mintext=%d\n", pgmCurrentMenu->gm_strName,
++    ctVisible, ctOverlap, ctClip, ctMisaligned, (pixMinTextH==100000) ? 0 : pixMinTextH);
++}
++
++// render mouse cursor if needed (pdp = full window; the cursor position is canvas-relative)
+ void RenderMouseCursor(CDrawPort *pdp)
+ {
+   // if mouse not used last
+@@ -2781,15 +2896,22 @@ void RenderMouseCursor(CDrawPort *pdp)
+     return;
+   }
+   _pGame->LCDSetDrawport(pdp);
+-  _pGame->LCDDrawPointer(_pixCursorPosI, _pixCursorPosJ);
++  _pGame->LCDDrawPointer(_pixCursorPosI+MenuCanvasOffsetI(), _pixCursorPosJ+MenuCanvasOffsetJ());
+ }
+ 
+ 
+ BOOL DoMenu( CDrawPort *pdp)
+ {
+   pdp->Unlock();
+-  CDrawPort dpMenu(pdp, TRUE);
+-  dpMenu.Lock();
++  // SSTRE (POC-87): dpFull covers the window (backgrounds, console lines, pointer);
++  // dpMenu is the aspect-safe canvas all gadgets are laid out on (= dpFull in legacy mode).
++  // The canvas is set up by SetAdjusters() on every display-mode change; recompute it here
++  // so that it always matches the current drawport.
++  CDrawPort dpFull(pdp, TRUE);
++  MenuComputeCanvas(dpFull.GetWidth(), dpFull.GetHeight());
++  CDrawPort dpMenu(&dpFull, PIXaabbox2D(PIX2D(MenuCanvasOffsetI(), MenuCanvasOffsetJ()),
++    PIX2D(MenuCanvasOffsetI()+MenuCanvasWidth(), MenuCanvasOffsetJ()+MenuCanvasHeight())));
++  dpFull.Lock();
+ 
+   MenuUpdateMouseFocus();
+ 
+@@ -2798,8 +2920,8 @@ BOOL DoMenu( CDrawPort *pdp)
+   _pGfx->GetCurrentDisplayMode(dmCurrent);
+   if (dmCurrent.IsFullScreen()) {
+     // clamp mouse pointer
+-    _pixCursorPosI = Clamp(_pixCursorPosI, (PIX)0, dpMenu.GetWidth());
+-    _pixCursorPosJ = Clamp(_pixCursorPosJ, (PIX)0, dpMenu.GetHeight());
++    _pixCursorPosI = Clamp(_pixCursorPosI, (PIX)0, MenuCanvasWidth());
++    _pixCursorPosJ = Clamp(_pixCursorPosJ, (PIX)0, MenuCanvasHeight());
+   // if in window
+   } else {
+     // use same mouse pointer as windows
+@@ -2836,17 +2958,25 @@ BOOL DoMenu( CDrawPort *pdp)
+     //UBYTE ubH3  = (INDEX)(tmNow*16.5f) & 255;
+     //UBYTE ubH4  = (INDEX)(tmNow*35.4f) & 255;
+ 
+-    // clear screen with background texture
++    // clear screen with background texture (whole window; tiled, never stretched)
+     _pGame->LCDPrepare(1.0f);
+-    _pGame->LCDSetDrawport(&dpMenu);
++    _pGame->LCDSetDrawport(&dpFull);
+     // do not allow game to show through
+-    dpMenu.Fill(C_BLACK|255);
++    dpFull.Fill(C_BLACK|255);
+     _pGame->LCDRenderClouds1();
+     _pGame->LCDRenderGrid();
+     _pGame->LCDRenderClouds2();
+-
++  }
++  // from here on the menu itself is drawn on the canvas
++  dpFull.Unlock();
++  dpMenu.Lock();
++  _pGame->LCDSetDrawport(&dpMenu);
++  if( bMenuActive)
++  {
+     FLOAT fScaleW = (FLOAT)pixW / 640.0f;
+     FLOAT fScaleH = (FLOAT)pixH / 480.0f;
++    // SSTRE: logos and thumbnails keep their aspect ratio on the responsive canvas
++    const FLOAT fLogoScaleW = (sam_iUILayout>0) ? fScaleH : fScaleW*dpMenu.dp_fWideAdjustment;
+     PIX   pixI0, pixJ0, pixI1, pixJ1;
+     // put logo(s) to main menu (if logos exist)
+     if( pgmCurrentMenu==&gmMainMenu)
+@@ -2856,9 +2986,14 @@ BOOL DoMenu( CDrawPort *pdp)
+         #define LOGOSIZE 50
+         const PIX pixLogoWidth  = (PIX) (LOGOSIZE * dpMenu.dp_fWideAdjustment);
+         const PIX pixLogoHeight = (PIX) (LOGOSIZE* td.GetHeight() / td.GetWidth());
+-        pixI0 = (PIX) ((640-pixLogoWidth -16)*fScaleW);
++        if (sam_iUILayout>0) {
++          pixI1 = (PIX) (pixW - 16*fScaleH);
++          pixI0 = (PIX) (pixI1 - LOGOSIZE*fLogoScaleW);
++        } else {
++          pixI0 = (PIX) ((640-pixLogoWidth -16)*fScaleW);
++          pixI1 = (PIX) (pixI0+ pixLogoWidth *fScaleW);
++        }
+         pixJ0 = (PIX) ((480-pixLogoHeight-16)*fScaleH);
+-        pixI1 = (PIX) (pixI0+ pixLogoWidth *fScaleW);
+         pixJ1 = (PIX) (pixJ0+ pixLogoHeight*fScaleH);
+         dpMenu.PutTexture( _ptoLogoODI, PIXaabbox2D( PIX2D( pixI0, pixJ0),PIX2D( pixI1, pixJ1)));
+         #undef LOGOSIZE
+@@ -2868,9 +3003,9 @@ BOOL DoMenu( CDrawPort *pdp)
+         #define LOGOSIZE 50
+         const PIX pixLogoWidth  = (PIX) (LOGOSIZE * dpMenu.dp_fWideAdjustment);
+         const PIX pixLogoHeight = (PIX) (LOGOSIZE* td.GetHeight() / td.GetWidth());
+-        pixI0 = (PIX) (12*fScaleW);
++        pixI0 = (PIX) (12*((sam_iUILayout>0) ? fScaleH : fScaleW));
+         pixJ0 = (PIX) ((480-pixLogoHeight-16)*fScaleH);
+-        pixI1 = (PIX) (pixI0+ pixLogoWidth *fScaleW);
++        pixI1 = (sam_iUILayout>0) ? (PIX) (pixI0+ LOGOSIZE*fLogoScaleW) : (PIX) (pixI0+ pixLogoWidth *fScaleW);
+         pixJ1 = (PIX) (pixJ0+ pixLogoHeight*fScaleH);
+         dpMenu.PutTexture( _ptoLogoCT, PIXaabbox2D( PIX2D( pixI0, pixJ0),PIX2D( pixI1, pixJ1)));
+         #undef LOGOSIZE
+@@ -2894,9 +3029,14 @@ BOOL DoMenu( CDrawPort *pdp)
+         const INDEX iSize = 95;
+         const PIX pixLogoWidth  = (PIX) (iSize * dpMenu.dp_fWideAdjustment);
+         const PIX pixLogoHeight = (PIX) (iSize * td.GetHeight() / td.GetWidth());
+-        pixI0 =  (PIX) ((640-pixLogoWidth - 35)*fScaleW);
++        if (sam_iUILayout>0) {
++          pixI1 = (PIX) (pixW - 35*fScaleH);
++          pixI0 = (PIX) (pixI1 - iSize*fLogoScaleW);
++        } else {
++          pixI0 =  (PIX) ((640-pixLogoWidth - 35)*fScaleW);
++          pixI1 = (PIX) (pixI0+ pixLogoWidth *fScaleW);
++        }
+         pixJ0 = (PIX) ((480-pixLogoHeight - 7)*fScaleH);
+-        pixI1 = (PIX) (pixI0+ pixLogoWidth *fScaleW);
+         pixJ1 = (PIX) (pixJ0+ pixLogoHeight*fScaleH);
+         dpMenu.PutTexture( _ptoLogoEAX, PIXaabbox2D( PIX2D( pixI0, pixJ0),PIX2D( pixI1, pixJ1)));
+       }
+@@ -2906,9 +3046,9 @@ BOOL DoMenu( CDrawPort *pdp)
+ #define THUMBH 96
+     // if there is a thumbnail
+     if( _bThumbnailOn) {
+-      const FLOAT fThumbScaleW = fScaleW * dpMenu.dp_fWideAdjustment;
+-      PIX pixOfs = (PIX) (8*fScaleW);
+-      pixI0 = (PIX) (8*fScaleW);
++      const FLOAT fThumbScaleW = fLogoScaleW;
++      PIX pixOfs = (PIX) (8*((sam_iUILayout>0) ? fScaleH : fScaleW));
++      pixI0 = (PIX) (8*((sam_iUILayout>0) ? fScaleH : fScaleW));
+       pixJ0 = (PIX) ((240-THUMBW/2)*fScaleH);
+       pixI1 = (PIX) (pixI0+ THUMBW*fThumbScaleW);
+       pixJ1 = (PIX) (pixJ0+ THUMBH*fScaleH);
+@@ -2943,13 +3083,16 @@ BOOL DoMenu( CDrawPort *pdp)
+       _pGame->MenuPostRenderMenu(pgmCurrentMenu->gm_pgmParentMenu->gm_strName);
+     }
+ 
+-    // gray it out
+-    dpMenu.Fill(C_BLACK|128);
++    // gray it out (whole window)
++    dpMenu.Unlock();
++    if (dpFull.Lock()) {
++      dpFull.Fill(C_BLACK|128);
++      dpFull.Unlock();
++    }
+ 
+     // clear popup box
+-    dpMenu.Unlock();
+     PIXaabbox2D box = FloatBoxToPixBox(&dpMenu, BoxPopup());
+-    CDrawPort dpPopup(pdp, box);
++    CDrawPort dpPopup(&dpMenu, box);
+     dpPopup.Lock();
+     _pGame->LCDSetDrawport(&dpPopup);
+     dpPopup.Fill(C_BLACK|255);
+@@ -2959,6 +3102,7 @@ BOOL DoMenu( CDrawPort *pdp)
+     _pGame->LCDScreenBox(_pGame->LCDGetColor(C_GREEN|255, "popup box"));
+     dpPopup.Unlock();
+     dpMenu.Lock();
++    _pGame->LCDSetDrawport(&dpMenu);
+   }
+ 
+   // no entity is under cursor initially
+@@ -2971,6 +3115,7 @@ BOOL DoMenu( CDrawPort *pdp)
+     // if gadget is visible
+     if( itmg->mg_bVisible) {
+       bStillInMenus = TRUE;
++      itmg->mg_bHasText = FALSE;
+       itmg->Render( &dpMenu);
+       if (FloatBoxToPixBox(&dpMenu, itmg->mg_boxOnScreen)>=PIX2D(_pixCursorPosI, _pixCursorPosJ)) {
+         _pmgUnderCursor = itmg;
+@@ -3019,11 +3164,19 @@ BOOL DoMenu( CDrawPort *pdp)
+       pixW*0.5f, pixH * _fGlobalTipAdjuster, _pGame->LCDGetColor(C_WHITE|255, "tool tip"));
+   }
+ 
+-  _pGame->ConsolePrintLastLines(&dpMenu);
+-
+-  RenderMouseCursor(&dpMenu);
++  if (sam_iUIDebugLayout>0) {
++    UIDebugDrawLayout(&dpMenu);
++    if (sam_iUIDebugLayout>=2) UIDebugLogLayout(&dpFull, &dpMenu);
++  }
+ 
++  // console lines and the pointer use the whole window
+   dpMenu.Unlock();
++  dpFull.Lock();
++  _pGame->ConsolePrintLastLines(&dpFull);
++
++  RenderMouseCursor(&dpFull);
++
++  dpFull.Unlock();
+   pdp->Lock();
+ 
+   return bStillInMenus;
+diff --git a/SamTSE/Sources/SeriousSam/Menu.h b/SamTSE/Sources/SeriousSam/Menu.h
+index fa6d671ac167e1e65cba16d9d774845e588693f9..5bbf211863cd45f42a27855349fa320052004dde 100644
+--- a/SamTSE/Sources/SeriousSam/Menu.h
++++ b/SamTSE/Sources/SeriousSam/Menu.h
+@@ -19,6 +19,16 @@ BOOL IsMenusInRoot(void);
+ void ChangeToMenu( class CGameMenu *pgmNew);
+ extern void PlayMenuSound(CSoundData *psd);
+ 
++// SSTRE: device-independent menu navigation (POC-88). Keyboard, mouse wheel and any
++// future controller input map onto these commands; they run the same code path as
++// the original keyboard handling (focus graph mg_pmgUp/Down/Left/Right per gadget).
++enum MenuNavCommand {
++  MNC_UP = 0, MNC_DOWN, MNC_LEFT, MNC_RIGHT,
++  MNC_ACCEPT, MNC_BACK, MNC_PAGEUP, MNC_PAGEDOWN,
++};
++void MenuNavigate(enum MenuNavCommand mnc);
++class CMenuGadget *MenuGetFocusedGadget(void);
++
+ #define KEYS_ON_SCREEN 14
+ #define LEVELS_ON_SCREEN 16
+ #define SERVERS_ON_SCREEN 15
+diff --git a/SamTSE/Sources/SeriousSam/MenuGadgets.cpp b/SamTSE/Sources/SeriousSam/MenuGadgets.cpp
+index 8d8c1e650805e96206fc25d6ea038f93c207ffb8..08b372f0066683516c01d7f74a03e11f55dbde2e 100644
+--- a/SamTSE/Sources/SeriousSam/MenuGadgets.cpp
++++ b/SamTSE/Sources/SeriousSam/MenuGadgets.cpp
+@@ -47,6 +47,23 @@ CMenuGadget::CMenuGadget( void)
+   mg_bLabel = FALSE;
+   mg_bFocused = FALSE;
+   mg_iInList = -1;    // not in list
++  mg_bHasText = FALSE;
++}
++
++extern INDEX sam_iUIDebugLayout;
++void UIRecordText(CMenuGadget *pmg, CDrawPort *pdp, const CTString &str, PIX pixX, PIX pixY, INDEX iAlign)
++{
++  if (sam_iUIDebugLayout<=0 || pmg==NULL || pdp->dp_FontData==NULL || str=="") return;
++  const PIX pixW = pdp->GetTextWidth(str);
++  const PIX pixH = (PIX)((pdp->dp_FontData->fd_pixCharHeight-1)*pdp->dp_fTextScaling);
++  const PIX pixX0 = (iAlign<0) ? pixX : ((iAlign>0) ? pixX-pixW : pixX-pixW/2);
++  PIXaabbox2D box(PIX2D(pixX0, pixY), PIX2D(pixX0+pixW, pixY+pixH));
++  if (pmg->mg_bHasText) {
++    pmg->mg_boxLastText |= box;
++  } else {
++    pmg->mg_boxLastText = box;
++    pmg->mg_bHasText = TRUE;
++  }
+ }
+ 
+ void CMenuGadget::OnActivate( void)
+@@ -151,6 +168,7 @@ void CMGTitle::Render( CDrawPort *pdp)
+   PIX pixJ = box.Min()(2);
+ 
+   pdp->PutTextC( mg_strText, pixI, pixJ, _pGame->LCDGetColor(C_WHITE|CT_OPAQUE, "title"));
++  UIRecordText(this, pdp, mg_strText, pixI, pixJ, 0);
+ }
+ 
+ CMGButton::CMGButton( void)
+@@ -273,6 +291,8 @@ void CMGButton::Render( CDrawPort *pdp)
+ 
+     pdp->PutTextR( mg_strLabel, pixIL, pixJ, col);
+     pdp->PutText( mg_strText, pixIR, pixJ, col);
++    UIRecordText(this, pdp, mg_strLabel, pixIL, pixJ, +1);
++    UIRecordText(this, pdp, mg_strText, pixIR, pixJ, -1);
+   } else {
+     CTString str = mg_strText;
+     if (pdp->dp_FontData->fd_bFixedWidth) {
+@@ -290,6 +310,9 @@ void CMGButton::Render( CDrawPort *pdp)
+          if( mg_iCenterI==-1) pdp->PutText(  str, box.Min()(1),    box.Min()(2), col);
+     else if( mg_iCenterI==+1) pdp->PutTextR( str, box.Max()(1),    box.Min()(2), col);
+     else                      pdp->PutTextC( str, box.Center()(1), box.Min()(2), col);
++         if( mg_iCenterI==-1) UIRecordText(this, pdp, str, box.Min()(1),    box.Min()(2), -1);
++    else if( mg_iCenterI==+1) UIRecordText(this, pdp, str, box.Max()(1),    box.Min()(2), +1);
++    else                      UIRecordText(this, pdp, str, box.Center()(1), box.Min()(2),  0);
+   }
+ 
+   // put cursor if editing
+@@ -599,6 +622,7 @@ void CMGArrow::Render( CDrawPort *pdp)
+   PIX pixI = box.Min()(1);
+   PIX pixJ = box.Min()(2);
+   pdp->PutText( str, pixI, pixJ, col);
++  UIRecordText(this, pdp, str, pixI, pixJ, -1);
+ }
+ 
+ void CMGArrow::OnActivate(void)
+@@ -778,9 +802,13 @@ void CMGTrigger::Render( CDrawPort *pdp)
+     if (mg_iCenterI==-1) {
+       pdp->PutText( mg_strLabel, box.Min()(1), pixJ, col);
+       pdp->PutTextR( strValue, box.Max()(1), pixJ, col);
++      UIRecordText(this, pdp, mg_strLabel, box.Min()(1), pixJ, -1);
++      UIRecordText(this, pdp, strValue, box.Max()(1), pixJ, +1);
+     } else {
+       pdp->PutTextR( mg_strLabel, pixIL, pixJ, col);
+       pdp->PutText( strValue, pixIR, pixJ, col);
++      UIRecordText(this, pdp, mg_strLabel, pixIL, pixJ, +1);
++      UIRecordText(this, pdp, strValue, pixIR, pixJ, -1);
+     }
+   } else {
+     CTString strLabel = mg_strLabel+": ";
+@@ -864,8 +892,8 @@ BOOL CMGSlider::OnKeyDown( int iVKey)
+ 
+ PIXaabbox2D CMGSlider::GetSliderBox(void)
+ {
+-  extern CDrawPort *pdp;
+-  PIXaabbox2D box = FloatBoxToPixBox(pdp, mg_boxOnScreen);
++  // SSTRE: the cursor is in menu-canvas coordinates, so the hit box must be too
++  PIXaabbox2D box = MenuFloatBoxToPixBox(mg_boxOnScreen);
+   PIX pixIR = (PIX) (box.Min()(1)+box.Size()(1)*0.55f);
+   PIX pixJ  = (PIX) (box.Min()(2));
+   PIX pixJSize  = (PIX) (box.Size()(2)*0.95f);
+@@ -891,6 +919,7 @@ void CMGSlider::Render( CDrawPort *pdp)
+ 
+   // print text left of slider
+   pdp->PutTextR( mg_strText, pixIL, pixJ, col);
++  UIRecordText(this, pdp, mg_strText, pixIL, pixJ, +1);
+ 
+   // draw box around slider
+   PIXaabbox2D aabbox( PIX2D(pixIR+1, pixJ), PIX2D(pixIR+pixISizeR-2, pixJ+pixJSize-2));
+@@ -927,8 +956,8 @@ void CMGLevelButton::OnSetFocus(void)
+ // return slider position on scren
+ PIXaabbox2D CMGVarButton::GetSliderBox(void)
+ { 
+-  extern CDrawPort *pdp;
+-  PIXaabbox2D box = FloatBoxToPixBox(pdp, mg_boxOnScreen);
++  // SSTRE: the cursor is in menu-canvas coordinates, so the hit box must be too
++  PIXaabbox2D box = MenuFloatBoxToPixBox(mg_boxOnScreen);
+   PIX pixIR = (PIX) (box.Min()(1)+box.Size()(1)*0.55f);
+   PIX pixJ  = (PIX) (box.Min()(2));
+   PIX pixISize = (PIX) (box.Size()(1)*0.13f);
+@@ -1030,6 +1059,7 @@ void CMGVarButton::Render( CDrawPort *pdp)
+     COLOR col = _pGame->LCDGetColor(C_WHITE|255, "separator");
+     CTString strText = mg_pvsVar->vs_strName;
+     pdp->PutTextC(strText, pixIC, pixJ, col);
++    UIRecordText(this, pdp, strText, pixIC, pixJ, 0);
+   }
+   else if (mg_pvsVar->Validate())
+   {
+@@ -1037,6 +1067,7 @@ void CMGVarButton::Render( CDrawPort *pdp)
+     if( mg_pvsVar->vs_strFilter!="") mg_bEnabled = _pShell->GetINDEX(mg_pvsVar->vs_strFilter);
+     COLOR col = GetCurrentColor();
+     pdp->PutTextR( mg_pvsVar->vs_strName, pixIL, pixJ, col);
++    UIRecordText(this, pdp, mg_pvsVar->vs_strName, pixIL, pixJ, +1);
+     // custom is by default
+     CTString strText = TRANS("Custom");
+     if( !mg_pvsVar->vs_bCustom)
+@@ -1066,6 +1097,7 @@ void CMGVarButton::Render( CDrawPort *pdp)
+     }
+     // write right text
+     pdp->PutText(strText, pixIR, pixJ, col);
++    UIRecordText(this, pdp, strText, pixIR, pixJ, -1);
+   }
+ }
+ 
+@@ -1932,4 +1964,6 @@ void CMGKeyDefinition::Render( CDrawPort *pdp)
+   COLOR col = GetCurrentColor();
+   pdp->PutTextR( mg_strLabel, pixIL, pixJ, col);
+   pdp->PutText( mg_strBinding, pixIR, pixJ, col);
++  UIRecordText(this, pdp, mg_strLabel, pixIL, pixJ, +1);
++  UIRecordText(this, pdp, mg_strBinding, pixIR, pixJ, -1);
+ }
+diff --git a/SamTSE/Sources/SeriousSam/MenuGadgets.h b/SamTSE/Sources/SeriousSam/MenuGadgets.h
+index 3583832908c0cea72ba1e6c27f15c2863d624f08..78c2cac49be34e5c917ebd3b239ba2a98075382b 100644
+--- a/SamTSE/Sources/SeriousSam/MenuGadgets.h
++++ b/SamTSE/Sources/SeriousSam/MenuGadgets.h
+@@ -21,6 +21,9 @@ public:
+   CMenuGadget *mg_pmgRight;
+   CMenuGadget *mg_pmgUp;
+   CMenuGadget *mg_pmgDown;
++  // SSTRE layout validation (sam_iUIDebugLayout): union of text drawn in the last frame
++  PIXaabbox2D mg_boxLastText;
++  BOOL mg_bHasText;
+ 
+   CMenuGadget( void);
+   // return TRUE if handled
+@@ -39,6 +42,9 @@ public:
+   virtual BOOL  IsSeparator(void) { return FALSE; };
+ };
+ 
++// SSTRE: remember the extent of a text drawn by a gadget (iAlign -1 left, 0 centre, +1 right)
++void UIRecordText(CMenuGadget *pmg, CDrawPort *pdp, const CTString &str, PIX pixX, PIX pixY, INDEX iAlign);
++
+ enum ButtonFontSize {
+   BFS_SMALL = 0,
+   BFS_MEDIUM = 1,
+diff --git a/SamTSE/Sources/SeriousSam/MenuPrinting.cpp b/SamTSE/Sources/SeriousSam/MenuPrinting.cpp
+index 5effe859b894bf12c64cd208004e012d6719156f..75b3bdc159c101d744557590fca8acfcbe1d9150 100644
+--- a/SamTSE/Sources/SeriousSam/MenuPrinting.cpp
++++ b/SamTSE/Sources/SeriousSam/MenuPrinting.cpp
+@@ -14,6 +14,63 @@ __extern FLOAT _fNoUpStartJ	= 0.24f;
+ __extern FLOAT _fNoDownStartJ	= 0.44f;
+ __extern FLOAT _fNoSizeJ		= 0.04f;
+ 
++// SSTRE responsive menu layout (POC-87, proposed ADR-0017).
++// The menu is laid out on a centred "canvas" whose aspect ratio is clamped to
++// [sam_fUIMinAspect, sam_fUIMaxAspect]; backgrounds still cover the whole window.
++// All gadget boxes stay in the original normalized [0,1] space of that canvas, so the
++// existing layout code and the per-aspect adjuster tables are reused unchanged.
++__extern INDEX sam_iUILayout      = 1;           // 0 = legacy (stretch over the whole window), 1 = aspect-safe canvas
++__extern FLOAT sam_fUIMaxAspect   = 16.0f/9.0f;  // widest canvas (wider windows get side margins)
++__extern FLOAT sam_fUIMinAspect   = 5.0f/4.0f;   // narrowest canvas (taller windows get top/bottom margins)
++__extern FLOAT sam_fUIScale       = 0.0f;        // fixed-pixel text (console): 0 = auto (integer steps of height/720), >0 = factor
++__extern INDEX sam_iUIDebugLayout = 0;           // 1 = draw hit boxes, 2 = also log layout and focus changes
++
++static PIX _pixMenuCanvasI0 = 0;
++static PIX _pixMenuCanvasJ0 = 0;
++static PIX _pixMenuCanvasW  = 640;
++static PIX _pixMenuCanvasH  = 480;
++
++PIXaabbox2D MenuComputeCanvas(PIX pixW, PIX pixH)
++{
++  PIX pixCW = pixW;
++  PIX pixCH = pixH;
++  if (sam_iUILayout>0 && pixW>0 && pixH>0) {
++    const FLOAT fMax = Clamp(sam_fUIMaxAspect, 1.0f, 8.0f);
++    const FLOAT fMin = Clamp(sam_fUIMinAspect, 0.5f, fMax);
++    if ((FLOAT)pixCW > pixCH*fMax) pixCW = (PIX)floor(pixCH*fMax+0.5f);
++    if ((FLOAT)pixCW < pixCH*fMin) pixCH = (PIX)floor(pixCW/fMin+0.5f);
++  }
++  _pixMenuCanvasI0 = (pixW-pixCW)/2;
++  _pixMenuCanvasJ0 = (pixH-pixCH)/2;
++  _pixMenuCanvasW  = ClampDn(pixCW, (PIX)1);
++  _pixMenuCanvasH  = ClampDn(pixCH, (PIX)1);
++  return PIXaabbox2D(PIX2D(_pixMenuCanvasI0, _pixMenuCanvasJ0),
++                     PIX2D(_pixMenuCanvasI0+_pixMenuCanvasW, _pixMenuCanvasJ0+_pixMenuCanvasH));
++}
++
++PIX MenuCanvasOffsetI(void) { return _pixMenuCanvasI0; }
++PIX MenuCanvasOffsetJ(void) { return _pixMenuCanvasJ0; }
++PIX MenuCanvasWidth(void)   { return _pixMenuCanvasW; }
++PIX MenuCanvasHeight(void)  { return _pixMenuCanvasH; }
++
++// same as FloatBoxToPixBox() on the menu canvas, usable outside of rendering (mouse hit tests)
++PIXaabbox2D MenuFloatBoxToPixBox(const FLOATaabbox2D &boxF)
++{
++  return PIXaabbox2D(
++    PIX2D(boxF.Min()(1)*_pixMenuCanvasW, boxF.Min()(2)*_pixMenuCanvasH),
++    PIX2D(boxF.Max()(1)*_pixMenuCanvasW, boxF.Max()(2)*_pixMenuCanvasH));
++}
++
++// scale for text that the original code draws at a fixed pixel size (console font)
++FLOAT UIFixedTextScale(PIX pixScreenH)
++{
++  if (sam_fUIScale>0.0f) {
++    return Clamp(sam_fUIScale, 0.5f, 6.0f);
++  }
++  // auto: integer steps keep the bitmap font crisp; 1.0 below 1440 lines (= legacy)
++  return Clamp((FLOAT)floor(pixScreenH/720.0f), 1.0f, 4.0f);
++}
++
+ #ifdef SAM_VERSION_FE105
+ #define _scaler_ 3.5
+ #else
+diff --git a/SamTSE/Sources/SeriousSam/MenuPrinting.h b/SamTSE/Sources/SeriousSam/MenuPrinting.h
+index c5a0f5abd7d9432abf3803f05bc3e5cdc34f925d..cc7ffe13716a45d832f1ba047c3d4c0d699728e5 100644
+--- a/SamTSE/Sources/SeriousSam/MenuPrinting.h
++++ b/SamTSE/Sources/SeriousSam/MenuPrinting.h
+@@ -44,6 +44,15 @@ void SetFontBig(CDrawPort *pdp);
+ void SetFontMedium(CDrawPort *pdp);
+ void SetFontSmall(CDrawPort *pdp);
+ 
++// SSTRE responsive menu layout (POC-87)
++PIXaabbox2D MenuComputeCanvas(PIX pixW, PIX pixH);
++PIX MenuCanvasOffsetI(void);
++PIX MenuCanvasOffsetJ(void);
++PIX MenuCanvasWidth(void);
++PIX MenuCanvasHeight(void);
++PIXaabbox2D MenuFloatBoxToPixBox(const FLOATaabbox2D &boxF);
++FLOAT UIFixedTextScale(PIX pixScreenH);
++
+ 
+ #endif  /* include-once check. */
+ 
+diff --git a/SamTSE/Sources/SeriousSam/SeriousSam.cpp b/SamTSE/Sources/SeriousSam/SeriousSam.cpp
+index bc241240ddc9c0248d64a00030237bc78e0230f2..1e40e6b7488da6a59fc1ebfd5f341d42cbb8c68d 100644
+--- a/SamTSE/Sources/SeriousSam/SeriousSam.cpp
++++ b/SamTSE/Sources/SeriousSam/SeriousSam.cpp
+@@ -48,6 +48,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include "LCDDrawing.h"
+ #include "CmdLine.h"
+ #include "Credits.h"
++#include "MenuPrinting.h"
+ 
+ 
+ CGame *_pGame = NULL;
+@@ -99,6 +100,11 @@ static INDEX sam_iMaxFPSActive   = 500;
+ static INDEX sam_iMaxFPSInactive = 10;
+ static INDEX sam_bPauseOnMinimize = TRUE; // auto-pause when window has been minimized
+ __extern INDEX sam_bWideScreen = FALSE;
++extern INDEX sam_iUILayout;
++extern FLOAT sam_fUIMaxAspect;
++extern FLOAT sam_fUIMinAspect;
++extern FLOAT sam_fUIScale;
++extern INDEX sam_iUIDebugLayout;
+ __extern FLOAT sam_fPlayerOffset = 0.0f;
+ 
+ // display mode settings
+@@ -570,118 +576,101 @@ static void atexit_sdlquit(void) { static bool firsttime = true; if (firsttime)
+ #endif
+ 
+ //#### SetAdjusters()
++// Per-aspect layout constants (values unchanged from the original table).
++// Buckets: 0 = 4:3, 1 = 5:4, 2 = 16:9, 3 = 16:10, 4 = 21:9.
++struct MenuAdjusterSet {
++  FLOAT fBigSizeJ, fMediumSizeJ, fBigStartJ, fNoUpStartJ, fNoDownStartJ;
++  FLOAT fTop, fList, fTip, fInfo, fProfile, fOptions, fMod, fButton, fProfileFOV, fPlayerProfile;
++};
++struct GameAdjusterSet {
++  FLOAT fWeaponFOV, fPlayerFOV, fArmorHeight, fFragScorerHeight;
++};
++static const MenuAdjusterSet _amasMenu[5] = {
++  { 0.050f, 0.03f, 0.40f, 0.25f, 0.44f,  0.12f, 0.55f, 0.90f, 0.80f, 0.75f, 0.45f, 0.55f, 1.20f, 33.0f, 0.38f },
++  { 0.050f, 0.03f, 0.40f, 0.25f, 0.44f,  0.12f, 0.55f, 0.90f, 0.80f, 0.75f, 0.45f, 0.55f, 1.20f, 33.0f, 0.38f },
++  { 0.060f, 0.04f, 0.40f, 0.25f, 0.44f,  0.15f, 0.45f, 0.90f, 0.80f, 0.60f, 0.45f, 0.65f, 1.20f, 35.0f, 0.35f },
++  { 0.050f, 0.03f, 0.40f, 0.25f, 0.44f,  0.15f, 0.45f, 0.90f, 0.80f, 0.60f, 0.45f, 0.55f, 1.20f, 35.0f, 0.32f },
++  { 0.076f, 0.04f, 0.25f, 0.25f, 0.25f,  0.19f, 0.75f, 0.90f, 0.90f, 0.70f, 0.75f, 1.05f, 1.00f, 45.0f, 0.10f },
++};
++static const GameAdjusterSet _agasGame[5] = {
++  { 1.00f, 1.00f, 0.700f, 0.75f },
++  { 1.00f, 1.00f, 0.700f, 0.75f },
++  { 1.25f, 1.15f, 0.835f, 1.50f },
++  { 1.15f, 1.10f, 0.780f, 1.17f },
++  { 1.55f, 1.35f, 1.000f, 2.35f },
++};
++
++// original bucket selection: exact ratio windows, -1 = no match (values are left unchanged)
++static INDEX AdjusterBucketLegacy(FLOAT ratio)
++{
++  if (ratio >= 1.32f && ratio <= 1.34f) return 0;
++  if (ratio >= 1.2f  && ratio <= 1.26f) return 1;
++  if (ratio >= 1.76f && ratio <= 1.78f) return 2;
++  if (ratio >= 1.5f  && ratio <= 1.70f) return 3;
++  if (ratio >= 2.32f && ratio <= 2.34f) return 4;
++  return -1;
++}
++
++// continuous selection for the responsive menu canvas: every ratio maps to its nearest bucket
++static INDEX AdjusterBucketContinuous(FLOAT ratio)
++{
++  if (ratio < 1.29f) return 1;
++  if (ratio < 1.42f) return 0;
++  if (ratio < 1.72f) return 3;
++  if (ratio < 2.05f) return 2;
++  return 4;
++}
++
+ void SetAdjusters()
+ {
+-	if (pdp == NULL) return;
+-	float ratio = (float)pdp->GetWidth() / (float)pdp->GetHeight();
+- 	if (ratio >= 1.32f && ratio <= 1.34f) 		//4:3
+- 	{
+-		_fBigSizeJ					= 0.050f;
+-		_fMediumSizeJ 				= 0.03f;	//medium font row size
+- 		_fBigStartJ					= 0.40f;	//Position of the contents below large font title
+-		_fNoUpStartJ				= 0.25f;	//Postiion of contents without large font title
+-		_fNoDownStartJ				= 0.44f;
+-		_fGlobalTopAdjuster 		= 0.12f;
+-		_fGlobalListAdjuster 		= 0.55f;
+-		_fGlobalTipAdjuster 		= 0.90f;
+-		_fGlobalInfoAdjuster 		= 0.80f;
+-		_fGlobalProfileAdjuster 	= 0.75f;
+-		_fGlobalOptionsAdjuster 	= 0.45f;
+-		_fGlobalModAdjuster 		= 0.55f;
+-		_fGlobalButtonAdjuster  	= 1.20f;		//Menu items and buttons offset
+-		_fWeaponFOVAdjuster			= 1.0f;		//Field of View for weapon
+-		_fPlayerFOVAdjuster			= 1.0f;		//Field of View for player
+-		_fGlobalProfileFOVAdjuster	= 33.0f;
+-		_fArmorHeightAdjuster		= 0.7f;
+-		_fFragScorerHeightAdjuster	= 0.75f;
+-        _fMenuPlayerProfileAdjuster = 0.38f;
+-	}else if (ratio >= 1.2f && ratio <= 1.26f) 		//5:4
+- 	{
+-		_fBigSizeJ					= 0.050f;
+-		_fMediumSizeJ 				= 0.03f;	//medium font row size
+- 		_fBigStartJ					= 0.40f;	//Position of the contents below large font title
+-		_fNoUpStartJ				= 0.25f;	//Postiion of contents without large font title
+-		_fNoDownStartJ				= 0.44f;
+-		_fGlobalTopAdjuster 		= 0.12f;
+-		_fGlobalListAdjuster 		= 0.55f;
+-		_fGlobalTipAdjuster 		= 0.90f;
+-		_fGlobalInfoAdjuster 		= 0.80f;
+-		_fGlobalProfileAdjuster 	= 0.75f;
+-		_fGlobalOptionsAdjuster 	= 0.45f;
+-		_fGlobalModAdjuster 		= 0.55f;
+-		_fGlobalButtonAdjuster  	= 1.20f;		//Menu items and buttons offset
+-		_fWeaponFOVAdjuster			= 1.0f;		//Field of View for weapon
+-		_fPlayerFOVAdjuster			= 1.0f;		//Field of View for player
+-		_fGlobalProfileFOVAdjuster	= 33.0f;
+-		_fArmorHeightAdjuster		= 0.7f;
+-		_fFragScorerHeightAdjuster	= 0.75f;
+-        _fMenuPlayerProfileAdjuster = 0.38f;
+- 	}else if (ratio >= 1.76f && ratio <= 1.78f) 	//16:9
+- 	{
+-		_fBigSizeJ					= 0.060f;
+-		_fMediumSizeJ 				= 0.04f;	//medium font row size
+- 		_fBigStartJ					= 0.40f;	//Position of the contents below large font title
+-		_fNoUpStartJ				= 0.25f;	//Postiion of contents without large font title
+-		_fNoDownStartJ				= 0.44f;
+-		_fGlobalTopAdjuster 		= 0.15f;
+-		_fGlobalListAdjuster 		= 0.45f;
+-		_fGlobalTipAdjuster 		= 0.90f;
+-		_fGlobalInfoAdjuster 		= 0.80f;
+-		_fGlobalProfileAdjuster 	= 0.60f;
+-		_fGlobalOptionsAdjuster 	= 0.45f;
+-		_fGlobalModAdjuster 		= 0.65f;
+-		_fGlobalButtonAdjuster  	= 1.20f;
+-		_fWeaponFOVAdjuster			= 1.25f;	//Field of View for weapon
+-		_fPlayerFOVAdjuster			= 1.15f;		//Field of View for player
+-		_fArmorHeightAdjuster		= 0.835f;
+-		_fFragScorerHeightAdjuster	= 1.5f;
+-		_fGlobalProfileFOVAdjuster	= 35.0f;
+-        _fMenuPlayerProfileAdjuster = 0.35f;
+- 	}else if (ratio >= 1.5 && ratio <= 1.70) 	//16:10
+- 	{
+-		_fBigSizeJ					= 0.050f;
+-		_fMediumSizeJ 				= 0.03f;	//medium font row size
+- 		_fBigStartJ					= 0.40f;	//Position of the contents below large font title
+-		_fNoUpStartJ				= 0.25f;	//Postiion of contents without large font title
+-		_fNoDownStartJ				= 0.44f;
+-		_fGlobalTopAdjuster 		= 0.15f;
+-		_fGlobalListAdjuster 		= 0.45f;
+-		_fGlobalTipAdjuster 		= 0.90f;
+-		_fGlobalInfoAdjuster 		= 0.80f;
+-		_fGlobalProfileAdjuster 	= 0.60f;
+-		_fGlobalOptionsAdjuster 	= 0.45f;
+-		_fGlobalModAdjuster 		= 0.55f;
+-		_fGlobalButtonAdjuster  	= 1.20f;
+-		_fWeaponFOVAdjuster			= 1.15f;	//Field of View for weapon
+-		_fPlayerFOVAdjuster			= 1.10f;		//Field of View for player
+-		_fGlobalProfileFOVAdjuster	= 35.0f;
+-		_fArmorHeightAdjuster		= 0.78f;
+-		_fFragScorerHeightAdjuster	= 1.17f;
+-        _fMenuPlayerProfileAdjuster = 0.32f;
+- 	}else if (ratio >= 2.32 && ratio <= 2.34) 	//21:9
+- 	{
+-		_fBigSizeJ					= 0.076f;
+-		_fMediumSizeJ 				= 0.04f;	//medium font row size
+- 		_fBigStartJ					= 0.25f;	//Position of the contents below large font title
+-		_fNoUpStartJ				= 0.25f;	//Postiion of contents without large font title
+-		_fNoDownStartJ				= 0.25f;
+-		_fGlobalTopAdjuster 		= 0.19f;
+-		_fGlobalListAdjuster 		= 0.75f;
+-		_fGlobalTipAdjuster 		= 0.90f;
+-		_fGlobalInfoAdjuster 		= 0.90f;
+-		_fGlobalProfileAdjuster 	= 0.70f;
+-		_fGlobalOptionsAdjuster 	= 0.75f;
+-		_fGlobalModAdjuster 		= 1.05f;
+-		_fGlobalButtonAdjuster  	= 1.0f;
+-		_fWeaponFOVAdjuster			= 1.55f;	//Field of View for weapon
+-		_fPlayerFOVAdjuster			= 1.35f;		//Field of View for player
+-		_fGlobalProfileFOVAdjuster	= 45.0f;
+-		_fArmorHeightAdjuster	    = 1.0f;
+-		_fFragScorerHeightAdjuster	= 2.35f;
+-        _fMenuPlayerProfileAdjuster = 0.1f;
+-	}
++  if (pdp == NULL) return;
++  const FLOAT ratio = (float)pdp->GetWidth() / (float)pdp->GetHeight();
++
++  // game view / HUD adjusters: original behaviour (full drawport ratio)
++  const INDEX iGame = AdjusterBucketLegacy(ratio);
++  if (iGame>=0) {
++    const GameAdjusterSet &gas = _agasGame[iGame];
++    _fWeaponFOVAdjuster        = gas.fWeaponFOV;
++    _fPlayerFOVAdjuster        = gas.fPlayerFOV;
++    _fArmorHeightAdjuster      = gas.fArmorHeight;
++    _fFragScorerHeightAdjuster = gas.fFragScorerHeight;
++  }
++
++  // menu adjusters: ratio of the menu canvas (= full drawport in legacy mode)
++  INDEX iMenu = -1;
++  if (sam_iUILayout>0) {
++    PIXaabbox2D boxCanvas = MenuComputeCanvas(pdp->GetWidth(), pdp->GetHeight());
++    const FLOAT fCanvasRatio = (FLOAT)boxCanvas.Size()(1) / (FLOAT)boxCanvas.Size()(2);
++    iMenu = AdjusterBucketContinuous(fCanvasRatio);
++  } else {
++    MenuComputeCanvas(pdp->GetWidth(), pdp->GetHeight());
++    iMenu = AdjusterBucketLegacy(ratio);
++  }
++  if (iMenu>=0) {
++    const MenuAdjusterSet &mas = _amasMenu[iMenu];
++    _fBigSizeJ                  = mas.fBigSizeJ;
++    _fMediumSizeJ               = mas.fMediumSizeJ;
++    _fBigStartJ                 = mas.fBigStartJ;
++    _fNoUpStartJ                = mas.fNoUpStartJ;
++    _fNoDownStartJ              = mas.fNoDownStartJ;
++    _fGlobalTopAdjuster         = mas.fTop;
++    _fGlobalListAdjuster        = mas.fList;
++    _fGlobalTipAdjuster         = mas.fTip;
++    _fGlobalInfoAdjuster        = mas.fInfo;
++    _fGlobalProfileAdjuster     = mas.fProfile;
++    _fGlobalOptionsAdjuster     = mas.fOptions;
++    _fGlobalModAdjuster         = mas.fMod;
++    _fGlobalButtonAdjuster      = mas.fButton;
++    _fGlobalProfileFOVAdjuster  = mas.fProfileFOV;
++    _fMenuPlayerProfileAdjuster = mas.fPlayerProfile;
++  }
++  if (sam_iUIDebugLayout>=2) {
++    CPrintF("UILAYOUT adjusters: window %dx%d ratio %.3f, layout %d, canvas %dx%d at (%d,%d), menu bucket %d, game bucket %d\n",
++      pdp->GetWidth(), pdp->GetHeight(), ratio, sam_iUILayout, MenuCanvasWidth(), MenuCanvasHeight(),
++      MenuCanvasOffsetI(), MenuCanvasOffsetJ(), iMenu, iGame);
++  }
+ 
+-  	ReInitializeMenus();
++  ReInitializeMenus();
+ }
+ //##### SetAdjusters() end
+ 
+@@ -761,6 +750,11 @@ BOOL Init( HINSTANCE hInstance, int nCmdShow, CTString strCmdLine)
+   _pShell->DeclareSymbol("persistent INDEX sam_bFirstStarted;", (void *) &sam_bFirstStarted);
+   _pShell->DeclareSymbol("persistent INDEX sam_bAutoAdjustAudio;", (void *) &sam_bAutoAdjustAudio);
+   _pShell->DeclareSymbol("persistent user INDEX sam_bWideScreen;", (void *) &sam_bWideScreen);
++  _pShell->DeclareSymbol("persistent user INDEX sam_iUILayout;",      (void *) &sam_iUILayout);
++  _pShell->DeclareSymbol("persistent user FLOAT sam_fUIMaxAspect;",   (void *) &sam_fUIMaxAspect);
++  _pShell->DeclareSymbol("persistent user FLOAT sam_fUIMinAspect;",   (void *) &sam_fUIMinAspect);
++  _pShell->DeclareSymbol("persistent user FLOAT sam_fUIScale;",       (void *) &sam_fUIScale);
++  _pShell->DeclareSymbol("user INDEX sam_iUIDebugLayout;",            (void *) &sam_iUIDebugLayout);
+   _pShell->DeclareSymbol("persistent user FLOAT sam_fPlayerOffset;", (void *) &sam_fPlayerOffset);
+   _pShell->DeclareSymbol("persistent user INDEX sam_bAutoPlayDemos;", (void *) &sam_bAutoPlayDemos);
+   _pShell->DeclareSymbol("persistent user INDEX sam_iMaxFPSActive;",   (void *) &sam_iMaxFPSActive);

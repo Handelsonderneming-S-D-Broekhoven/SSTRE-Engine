@@ -1,0 +1,800 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 21:37:52 +0100
+Subject: [PATCH] Distance fog after resolve: RgDrawFrameFogParams
+
+RgDrawFrameInfo::pFogParams (null = no fog, previous behaviour) with up to
+RG_MAX_FOG_LAYERS layers, applied in order. Per layer: linear colour that a
+fully fogged pixel shows, max opacity, function (linear / exp / exp2 of
+t = density * distance), distance start/end (clamped), view-space depth or
+radial distance, and an optional height layer (bottom/top along an up
+vector, constant / linear / exponential density graduation, averaged
+between camera and surface height).
+
+- CmComposition.comp: fogs the exposed linear colour before tonemapping;
+  the fog colour is mapped through the inverse of the tonemapping operator,
+  so a fully fogged pixel shows exactly the given colour, independent of
+  exposure. Screen-space emission is attenuated by the same factor. Sky
+  pixels are not fogged. Distance comes from SurfacePosition.
+- RsRasterizerFog.frag (new, shared Fog.h): rasterized geometry drawn into
+  the final image with the default view-projection is fogged per fragment
+  by the same function (world position from the clip position). The blend
+  state picks the operation: mix towards the fog colour (opaque/alpha),
+  fade out (additive), fade towards white (multiplicative). Swapchain, sky
+  and lens flare geometry are unchanged.
+- The rasterizer pipeline layout gets the global uniform as set 1, the push
+  constants a fog flag.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Include/RTGL1/RTGL1.h                    |  57 +++++++++++
+ Source/Generated/GenerateShaderCommon.py |  13 ++-
+ Source/Generated/ShaderCommonC.h         |   7 +-
+ Source/Generated/ShaderCommonGLSL.h      |   7 +-
+ Source/RasterPass.cpp                    |  10 +-
+ Source/Rasterizer.cpp                    |  76 ++++++++++++--
+ Source/Rasterizer.h                      |   4 +-
+ Source/ShaderManager.cpp                 |   1 +
+ Source/Shaders/CmComposition.comp        |  44 +++++++-
+ Source/Shaders/Fog.h                     | 125 +++++++++++++++++++++++
+ Source/Shaders/RsRasterizer.vert         |   3 +
+ Source/Shaders/RsRasterizerFog.frag      | 100 ++++++++++++++++++
+ Source/VulkanDevice.cpp                  |  43 ++++++++
+ 13 files changed, 470 insertions(+), 20 deletions(-)
+
+diff --git a/Include/RTGL1/RTGL1.h b/Include/RTGL1/RTGL1.h
+index f2eba9b3801a764a190cbda62c25e03d3d3bad28..420183b3421c556f325a60e407d18a90318fa72b 100644
+--- a/Include/RTGL1/RTGL1.h
++++ b/Include/RTGL1/RTGL1.h
+@@ -1153,6 +1153,61 @@ typedef struct RgDrawFrameRasterizedParams
+     RgBool32    depthBehindRefraction;
+ } RgDrawFrameRasterizedParams;
+ 
++#define RG_MAX_FOG_LAYERS 2
++
++typedef enum RgFogFunction
++{
++    RG_FOG_FUNCTION_LINEAR,     // fog = clamp(t, 0, 1)
++    RG_FOG_FUNCTION_EXP,        // fog = 1 - exp(-t)
++    RG_FOG_FUNCTION_EXP2,       // fog = 1 - exp(-t*t)
++} RgFogFunction;
++
++typedef enum RgFogHeightMode
++{
++    // The fog fills the whole space.
++    RG_FOG_HEIGHT_MODE_NONE,
++    // The fog fills a layer between heightBottom and heightTop, measured along heightUpVector.
++    // t is scaled by the part of the view ray's height span that lies inside the layer.
++    RG_FOG_HEIGHT_MODE_LAYER_CONSTANT,
++    // As above, and the density inside the layer grows with the depth below heightTop:
++    // linearly (heightGraduation * depth), or as 1 - exp(-heightGraduation * depth).
++    // The density is averaged between the camera and the surface heights and clamped to [0, 1].
++    RG_FOG_HEIGHT_MODE_LAYER_LINEAR,
++    RG_FOG_HEIGHT_MODE_LAYER_EXP,
++} RgFogHeightMode;
++
++typedef struct RgFogLayer
++{
++    // Linear colour that a fully fogged pixel shows in the final (tonemapped) image.
++    // It is independent of exposure, as a fog colour in a classic rasterizer.
++    RgFloat3D       color;
++    // Multiplier for the fog factor, [0..1].
++    float           maxOpacity;
++    RgFogFunction   function;
++    // t = density * distance * heightFactor, where
++    // distance = clamp(d - distanceStart, 0, distanceEnd - distanceStart) and
++    // d is the view-space depth of the surface, or the distance to the camera if radialDistance is true.
++    float           density;
++    float           distanceStart;
++    float           distanceEnd;
++    RgBool32        radialDistance;
++    RgFogHeightMode heightMode;
++    RgFloat3D       heightUpVector;
++    float           heightBottom;
++    float           heightTop;
++    float           heightGraduation;
++} RgFogLayer;
++
++// Distance fog, applied after the ray traced image is resolved and before tonemapping.
++// The sky is not fogged. Rasterized geometry drawn into the final image
++// (RG_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT, default view-projection matrix) is fogged per fragment
++// by the same function; swapchain and sky geometry are not. Layers are applied in order.
++typedef struct RgDrawFrameFogParams
++{
++    uint32_t            layerCount;     // up to RG_MAX_FOG_LAYERS
++    const RgFogLayer    *pLayers;
++} RgDrawFrameFogParams;
++
+ typedef struct RgDrawFrameInfo
+ {
+     // View and projection matrices are column major.
+@@ -1188,6 +1243,8 @@ typedef struct RgDrawFrameInfo
+     RgDrawFramePostEffectsParams                postEffectParams;
+     // Set to null, to use default values (all false).
+     const RgDrawFrameRasterizedParams           *pRasterizedParams;
++    // Set to null to disable fog.
++    const RgDrawFrameFogParams                  *pFogParams;
+ 
+ } RgDrawFrameInfo;
+ 
+diff --git a/Source/Generated/GenerateShaderCommon.py b/Source/Generated/GenerateShaderCommon.py
+index 1a03e4315622c88d9b385922a525424a42de4cb4..678b520b8c0ff122e22284ee082a1505a342dcdf 100644
+--- a/Source/Generated/GenerateShaderCommon.py
++++ b/Source/Generated/GenerateShaderCommon.py
+@@ -565,10 +565,21 @@ GLOBAL_UNIFORM_STRUCT = [
+     (TYPE_UINT32,       1,      "areFramebufsInitedByRT",           1),
+ 
+     (TYPE_FLOAT32,      1,      "bloomEmissionSaturationBias",      1),
+-    (TYPE_FLOAT32,      1,      "_pad1",                            1),
++    (TYPE_UINT32,       1,      "fogLayerCount",                    1),
+     (TYPE_FLOAT32,      1,      "_pad2",                            1),
+     (TYPE_FLOAT32,      1,      "_pad3",                            1),
+ 
++    # per fog layer: rgb, max opacity
++    (TYPE_FLOAT32,      4,      "fogColor",                         2),
++    # per fog layer: density, distance start, distance end, unused
++    (TYPE_FLOAT32,      4,      "fogDistance",                      2),
++    # per fog layer: up vector, graduation
++    (TYPE_FLOAT32,      4,      "fogHeightUp",                      2),
++    # per fog layer: bottom, top, unused, unused
++    (TYPE_FLOAT32,      4,      "fogHeightRange",                   2),
++    # per fog layer: function, height mode, radial distance, unused
++    (TYPE_INT32,        4,      "fogModes",                         2),
++
+     #(TYPE_FLOAT32,      1,      "_pad0",                            1),
+     #(TYPE_FLOAT32,      1,      "_pad1",                            1),
+     #(TYPE_FLOAT32,      1,      "_pad2",                            1),
+diff --git a/Source/Generated/ShaderCommonC.h b/Source/Generated/ShaderCommonC.h
+index 58e8fcd04e9c6dd69fa9b1f7ca9d17a0320487cc..6958455da0ef2610576582f1e3d202d7f5167e68 100644
+--- a/Source/Generated/ShaderCommonC.h
++++ b/Source/Generated/ShaderCommonC.h
+@@ -266,9 +266,14 @@ struct ShGlobalUniform
+     uint32_t applyViewProjToLensFlares;
+     uint32_t areFramebufsInitedByRT;
+     float bloomEmissionSaturationBias;
+-    float _pad1;
++    uint32_t fogLayerCount;
+     float _pad2;
+     float _pad3;
++    float fogColor[8];
++    float fogDistance[8];
++    float fogHeightUp[8];
++    float fogHeightRange[8];
++    int32_t fogModes[8];
+     int32_t instanceGeomInfoOffset[48];
+     int32_t instanceGeomInfoOffsetPrev[48];
+     int32_t instanceGeomCount[48];
+diff --git a/Source/Generated/ShaderCommonGLSL.h b/Source/Generated/ShaderCommonGLSL.h
+index fa490c5e19f2b9fd1656f02eaad4e34073e91a6b..01c53ddef53f13987da2222fab79e3211d9dcfaa 100644
+--- a/Source/Generated/ShaderCommonGLSL.h
++++ b/Source/Generated/ShaderCommonGLSL.h
+@@ -262,9 +262,14 @@ struct ShGlobalUniform
+     uint applyViewProjToLensFlares;
+     uint areFramebufsInitedByRT;
+     float bloomEmissionSaturationBias;
+-    float _pad1;
++    uint fogLayerCount;
+     float _pad2;
+     float _pad3;
++    vec4 fogColor[2];
++    vec4 fogDistance[2];
++    vec4 fogHeightUp[2];
++    vec4 fogHeightRange[2];
++    ivec4 fogModes[2];
+     ivec4 instanceGeomInfoOffset[12];
+     ivec4 instanceGeomInfoOffsetPrev[12];
+     ivec4 instanceGeomCount[12];
+diff --git a/Source/RasterPass.cpp b/Source/RasterPass.cpp
+index 8898ec1d7c5a0ee626862fce62e3e3d0039437bf..a8e43e3a43ecaf78582add577d5626c415518393 100644
+--- a/Source/RasterPass.cpp
++++ b/Source/RasterPass.cpp
+@@ -28,6 +28,8 @@
+ 
+ constexpr const char *VERT_SHADER = "VertRasterizer";
+ constexpr const char *FRAG_SHADER = "FragRasterizer";
++// geometry drawn into the final image: with distance fog (RgDrawFrameFogParams)
++constexpr const char *FRAG_SHADER_FOG = "FragRasterizerFog";
+ constexpr VkFormat DEPTH_FORMAT = VK_FORMAT_D32_SFLOAT;
+ constexpr const char *DEPTH_FORMAT_NAME = "VK_FORMAT_X8_D24_UNORM_PACK32";
+ 
+@@ -62,13 +64,13 @@ RTGL1::RasterPass::RasterPass(
+     CreateRasterRenderPass(ShFramebuffers_Formats[FB_IMAGE_INDEX_FINAL], ShFramebuffers_Formats[FB_IMAGE_INDEX_ALBEDO], DEPTH_FORMAT);
+ 
+     rasterPipelines = std::make_shared<RasterizerPipelines>(device, _pipelineLayout, rasterRenderPass, _instanceInfo.rasterizedVertexColorGamma);
+-    rasterPipelines->SetShaders(_shaderManager.get(), VERT_SHADER, FRAG_SHADER);
++    rasterPipelines->SetShaders(_shaderManager.get(), VERT_SHADER, FRAG_SHADER_FOG);
+ 
+     rasterSkyPipelines= std::make_shared<RasterizerPipelines>(device, _pipelineLayout, rasterSkyRenderPass, _instanceInfo.rasterizedVertexColorGamma);
+     rasterSkyPipelines->SetShaders(_shaderManager.get(), VERT_SHADER, FRAG_SHADER);
+ 
+     rasterGammaPipelines = std::make_shared<RasterizerPipelines>(device, _pipelineLayout, rasterRenderPass, _instanceInfo.rasterizedVertexColorGamma, true);
+-    rasterGammaPipelines->SetShaders(_shaderManager.get(), VERT_SHADER, FRAG_SHADER);
++    rasterGammaPipelines->SetShaders(_shaderManager.get(), VERT_SHADER, FRAG_SHADER_FOG);
+ 
+     depthCopying = std::make_shared<DepthCopying>(device, DEPTH_FORMAT, _shaderManager, _storageFramebuffers);
+ }
+@@ -226,9 +228,9 @@ void RTGL1::RasterPass::OnShaderReload(const ShaderManager *shaderManager)
+     rasterSkyPipelines->Clear();
+     rasterGammaPipelines->Clear();
+ 
+-    rasterPipelines->SetShaders(shaderManager, VERT_SHADER, FRAG_SHADER);
++    rasterPipelines->SetShaders(shaderManager, VERT_SHADER, FRAG_SHADER_FOG);
+     rasterSkyPipelines->SetShaders(shaderManager, VERT_SHADER, FRAG_SHADER);
+-    rasterGammaPipelines->SetShaders(shaderManager, VERT_SHADER, FRAG_SHADER);
++    rasterGammaPipelines->SetShaders(shaderManager, VERT_SHADER, FRAG_SHADER_FOG);
+ 
+     depthCopying->OnShaderReload(shaderManager);
+ }
+diff --git a/Source/Rasterizer.cpp b/Source/Rasterizer.cpp
+index 3d79afec81bc0246a3f2d3dc5b634a26570850a9..759cbb8c41255b5775b08155890d440d11f4247a 100644
+--- a/Source/Rasterizer.cpp
++++ b/Source/Rasterizer.cpp
+@@ -35,18 +35,56 @@ namespace RTGL1
+ 
+ 
+ 
++// must be identical to RASTER_FOG_BLEND_* in RsRasterizerFog.frag
++enum RasterFogBlend : uint32_t
++{
++    RASTER_FOG_BLEND_NONE   = 0,
++    RASTER_FOG_BLEND_MIX    = 1,
++    RASTER_FOG_BLEND_ADD    = 2,
++    RASTER_FOG_BLEND_MUL    = 3,
++};
++
++static uint32_t GetRasterFogBlend(const RasterizedDataCollector::DrawInfo &info)
++{
++    // fog needs the world position, which is reconstructed with the default view-projection
++    if (!info.isDefaultViewProjMatrix)
++    {
++        return RASTER_FOG_BLEND_NONE;
++    }
++
++    if (!(info.pipelineState & RG_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE))
++    {
++        return RASTER_FOG_BLEND_MIX;
++    }
++
++    // result = src * S + dst * D
++    if (info.blendFuncDst == RG_BLEND_FACTOR_ONE)
++    {
++        return RASTER_FOG_BLEND_ADD;
++    }
++
++    if (info.blendFuncSrc == RG_BLEND_FACTOR_DST_COLOR || 
++        (info.blendFuncSrc == RG_BLEND_FACTOR_ZERO && info.blendFuncDst == RG_BLEND_FACTOR_SRC_COLOR))
++    {
++        return RASTER_FOG_BLEND_MUL;
++    }
++
++    return RASTER_FOG_BLEND_MIX;
++}
++
+ struct RasterizedPushConst
+ {
+     float vp[16];
+     float c[4];
+     uint32_t t;
++    uint32_t fogFlags;
+ 
+-    explicit RasterizedPushConst(const RasterizedDataCollector::DrawInfo &info, const float *defaultViewProj)
++    explicit RasterizedPushConst(const RasterizedDataCollector::DrawInfo &info, const float *defaultViewProj, bool applyFog)
+     {
+         float model[16];
+         Matrix::ToMat4Transposed(model, info.transform);
+ 
+-        static_assert(sizeof(*this) == 16 * sizeof(float) + 4 * sizeof(float) + sizeof(uint32_t), "");
++        static_assert(sizeof(*this) == 16 * sizeof(float) + 4 * sizeof(float) + 2 * sizeof(uint32_t), "");
+ 
+         if (!info.isDefaultViewProjMatrix)
+         {
+@@ -59,6 +97,7 @@ struct RasterizedPushConst
+ 
+         memcpy(c, info.color, 4 * sizeof(float));
+         t = info.textureIndex;
++        fogFlags = applyFog ? GetRasterFogBlend(info) : RASTER_FOG_BLEND_NONE;
+     }
+ };
+ 
+@@ -89,7 +128,7 @@ Rasterizer::Rasterizer(
+     collectorGeneral = std::make_shared<RasterizedDataCollectorGeneral>(device, allocator, _textureManager, _instanceInfo.rasterizedMaxVertexCount, _instanceInfo.rasterizedMaxIndexCount);
+     collectorSky = std::make_shared<RasterizedDataCollectorSky>(device, allocator, _textureManager, _instanceInfo.rasterizedSkyMaxVertexCount, _instanceInfo.rasterizedSkyMaxIndexCount);
+ 
+-    CreatePipelineLayout(_textureManager->GetDescSetLayout());
++    CreatePipelineLayout(_textureManager->GetDescSetLayout(), _uniform->GetDescSetLayout());
+ 
+     rasterPass = std::make_shared<RasterPass>(device, _physDevice, commonPipelineLayout, _shaderManager, storageFramebuffers, _instanceInfo);
+     swapchainPass = std::make_shared<SwapchainPass>(device, commonPipelineLayout, _shaderManager, _instanceInfo);
+@@ -329,7 +368,8 @@ void Rasterizer::DrawToFinalImage(VkCommandBuffer cmd, uint32_t frameIndex,
+         collectorGeneral->GetIndexBuffer(),
+         textureManager->GetDescSet(frameIndex),
+         defaultViewProj,
+-        lensFlares.get()
++        lensFlares.get(),
++        true
+     };
+ 
+     if (!blendInGamma || collectorGeneral->GetRasterDrawInfos().empty())
+@@ -353,7 +393,8 @@ void Rasterizer::DrawToFinalImage(VkCommandBuffer cmd, uint32_t frameIndex,
+             collectorGeneral->GetIndexBuffer(),
+             textureManager->GetDescSet(frameIndex),
+             defaultViewProj,
+-            nullptr
++            nullptr,
++            true
+         };
+         Draw(cmd, frameIndex, geomParams);
+     }
+@@ -450,9 +491,15 @@ void Rasterizer::Draw(VkCommandBuffer cmd, uint32_t frameIndex, const DrawParams
+ 
+         VkDeviceSize offset = 0;
+ 
++        VkDescriptorSet sets[] =
++        {
++            drawParams.texturesDescSet,
++            uniform->GetDescSet(frameIndex),
++        };
++
+         vkCmdBindDescriptorSets(
+             cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, drawParams.pipelines->GetPipelineLayout(), 0,
+-            1, &drawParams.texturesDescSet,
++            std::size(sets), sets,
+             0, nullptr);
+         vkCmdBindVertexBuffers(cmd, 0, 1, &drawParams.vertexBuffer, &offset);
+         vkCmdBindIndexBuffer(cmd, drawParams.indexBuffer, offset, VK_INDEX_TYPE_UINT32);
+@@ -470,7 +517,7 @@ void Rasterizer::Draw(VkCommandBuffer cmd, uint32_t frameIndex, const DrawParams
+ 
+             // push const
+             {
+-                RasterizedPushConst push(info, drawParams.defaultViewProj);
++                RasterizedPushConst push(info, drawParams.defaultViewProj, drawParams.applyFog);
+ 
+                 vkCmdPushConstants(
+                     cmd, drawParams.pipelines->GetPipelineLayout(),
+@@ -550,20 +597,27 @@ void Rasterizer::OnFramebuffersSizeChange(const ResolutionState &resolutionState
+     swapchainPass->CreateFramebuffers(resolutionState.upscaledWidth, resolutionState.upscaledHeight, storageFramebuffers);
+ }
+ 
+-void Rasterizer::CreatePipelineLayout(VkDescriptorSetLayout texturesSetLayout)
++void Rasterizer::CreatePipelineLayout(VkDescriptorSetLayout texturesSetLayout, VkDescriptorSetLayout uniformSetLayout)
+ {
+     VkPushConstantRange pushConst = {};
+     pushConst.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+     pushConst.offset = 0;
+-    pushConst.size = 16 * sizeof(float) + 4 * sizeof(float) + sizeof(uint32_t);
++    pushConst.size = sizeof(RasterizedPushConst);
++
++    // set 1 (global uniform) is used by RsRasterizerFog.frag
++    VkDescriptorSetLayout setLayouts[] =
++    {
++        texturesSetLayout,
++        uniformSetLayout,
++    };
+ 
+     VkPipelineLayoutCreateInfo layoutInfo = {};
+     layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+     layoutInfo.pushConstantRangeCount = 1;
+     layoutInfo.pPushConstantRanges = &pushConst;
+ 
+-    layoutInfo.setLayoutCount = 1;
+-    layoutInfo.pSetLayouts = &texturesSetLayout;
++    layoutInfo.setLayoutCount = std::size(setLayouts);
++    layoutInfo.pSetLayouts = setLayouts;
+ 
+     VkResult r = vkCreatePipelineLayout(device, &layoutInfo, nullptr, &commonPipelineLayout);
+     VK_CHECKERROR(r);
+diff --git a/Source/Rasterizer.h b/Source/Rasterizer.h
+index f566a1e8d8fe3df22f37b50b452c8c86f31c5f22..9f8df31d38f84adfd4265e6bc137affc82af39b0 100644
+--- a/Source/Rasterizer.h
++++ b/Source/Rasterizer.h
+@@ -99,12 +99,14 @@ private:
+         float *defaultViewProj;
+         // not the best way to optionally draw lens flares
+         LensFlares *pLensFlares;
++        // apply distance fog to the geometry (RsRasterizerFog.frag)
++        bool applyFog = false;
+     };
+ 
+ private:
+     void Draw(VkCommandBuffer cmd, uint32_t frameIndex, const DrawParams &drawParams);
+ 
+-    void CreatePipelineLayout(VkDescriptorSetLayout texturesSetLayout);
++    void CreatePipelineLayout(VkDescriptorSetLayout texturesSetLayout, VkDescriptorSetLayout uniformSetLayout);
+ 
+     // gamma-space blending of the rasterized geometry in the final image
+     void CreateRasterGammaPipeline(const ShaderManager *shaderManager);
+diff --git a/Source/ShaderManager.cpp b/Source/ShaderManager.cpp
+index a6f6c025520168b0f114b0f3bb5208e656f8a753..bef87f6cc1239911797cd5d46c3dc131d5d14cf5 100644
+--- a/Source/ShaderManager.cpp
++++ b/Source/ShaderManager.cpp
+@@ -51,6 +51,7 @@ static ShaderModuleDefinition G_SHADERS[] =
+     {"CLuminanceAvg",           "CmLuminanceAvg.comp.spv"              },
+     {"VertRasterizer",          "RsRasterizer.vert.spv"                },
+     {"FragRasterizer",          "RsRasterizer.frag.spv"                },
++    {"FragRasterizerFog",       "RsRasterizerFog.frag.spv"             },
+     {"VertRasterizerMultiview", "RsRasterizerMultiview.vert.spv"       },
+     {"VertFullscreenQuad",      "RsFullscreenQuad.vert.spv"            },
+     {"FragDepthCopying",        "RsDepthCopying.frag.spv"              },
+diff --git a/Source/Shaders/CmComposition.comp b/Source/Shaders/CmComposition.comp
+index 4fb4ad0f9b1d28bde77be447d405fdf9b54aac69..7f5e3d8d5ad6ba2cae75ea33e6c54f615a2d5e96 100644
+--- a/Source/Shaders/CmComposition.comp
++++ b/Source/Shaders/CmComposition.comp
+@@ -24,6 +24,7 @@
+ #define DESC_SET_GLOBAL_UNIFORM 1
+ #define DESC_SET_TONEMAPPING 2
+ #include "ShaderCommonGLSLFunc.h"
++#include "Fog.h"
+ 
+ layout(local_size_x = COMPUTE_COMPOSE_GROUP_SIZE_X, local_size_y = COMPUTE_COMPOSE_GROUP_SIZE_Y, local_size_z = 1) in;
+ 
+@@ -45,6 +46,32 @@ vec3 Uncharted2Tonemap(vec3 color)
+     return Uncharted2TonemapOp(2.0 * color) / Uncharted2TonemapOp(vec3(w));
+ }
+ 
++// Inverse of Uncharted2Tonemap: the exposed linear value that tonemaps to 'target'.
++// Used to fog in linear space before tonemapping while a fully fogged pixel
++// still shows exactly the fog colour (RgFogLayer::color), independent of exposure.
++vec3 Uncharted2TonemapInverse(vec3 target)
++{
++    const float A = 0.15;
++    const float B = 0.50;
++    const float C = 0.10;
++    const float D = 0.20;
++    const float E = 0.02;
++    const float F = 0.30;
++
++    const float w = globalUniform.luminanceWhitePoint;
++    const float opW = Uncharted2TonemapOp(vec3(w)).x;
++    // the operator approaches 1 - E/F for large inputs
++    const vec3 q = clamp(target, vec3(0.0), vec3(0.999 * (1.0 - E / F) / opW)) * opW + E / F;
++
++    // A(1-q)u^2 + B(C-q)u + D(E-qF) = 0, u = 2x
++    const vec3 a = A * (1.0 - q);
++    const vec3 b = B * (C - q);
++    const vec3 c = D * (E - q * F);
++    const vec3 u = (-b + sqrt(max(b * b - 4.0 * a * c, vec3(0.0)))) / (2.0 * a);
++
++    return max(u, vec3(0.0)) * 0.5;
++}
++
+ vec3 reinhard(const vec3 c)
+ {
+     const vec3 c1 = clamp(c, exp2(globalUniform.minLogLuminance), exp2(globalUniform.maxLogLuminance));
+@@ -93,11 +120,26 @@ void main()
+     if (globalUniform.areFramebufsInitedByRT != 0 && !isSky(albedo4))
+     {
+         color *= getExposure();
++
++        // distance fog, in linear space before tonemapping
++        float fogTransmittance = 1.0;
++        if (globalUniform.fogLayerCount > 0)
++        {
++            const vec3 surfPos = texelFetch(framebufSurfacePosition_Sampler, getCheckerboardPix(pix), 0).xyz;
++
++            for (uint i = 0; i < min(globalUniform.fogLayerCount, 2u); i++)
++            {
++                const float f = fogGetFactor(i, surfPos);
++                color = mix(color, Uncharted2TonemapInverse(globalUniform.fogColor[i].rgb), f);
++                fogTransmittance *= 1.0 - f;
++            }
++        }
++
+         //color = reinhard(color);
+         color = Uncharted2Tonemap(color);
+ 
+         const vec3 emission = albedo4.rgb * getScreenEmissionFromAlbedo4(albedo4) * globalUniform.emissionMaxScreenColor;
+-        color += emission;
++        color += emission * fogTransmittance;
+     }
+     else
+     {
+diff --git a/Source/Shaders/Fog.h b/Source/Shaders/Fog.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..28b0c966063c7edd20a6a5bc5f88c7f5afc7e645
+--- /dev/null
++++ b/Source/Shaders/Fog.h
+@@ -0,0 +1,125 @@
++// Copyright (c) 2026 Handelsonderneming S.D. Broekhoven, trading as ITEagle Europe
++// 
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++// 
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++// 
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++// Distance fog (RgDrawFrameFogParams), shared by the composition pass and the
++// rasterized geometry drawn into the final image. Requires DESC_SET_GLOBAL_UNIFORM.
++
++#define FOG_FUNCTION_LINEAR         0
++#define FOG_FUNCTION_EXP            1
++#define FOG_FUNCTION_EXP2           2
++
++#define FOG_HEIGHT_MODE_NONE        0
++#define FOG_HEIGHT_MODE_CONSTANT    1
++#define FOG_HEIGHT_MODE_LINEAR      2
++#define FOG_HEIGHT_MODE_EXP         3
++
++// Part of the height span between the camera and the point that lies inside the layer,
++// scaled by the averaged density of the layer along that span.
++float fogGetHeightFactor(uint layer, float hCamera, float hPoint)
++{
++    const int mode = globalUniform.fogModes[layer].y;
++    if (mode == FOG_HEIGHT_MODE_NONE)
++    {
++        return 1.0;
++    }
++
++    const float bottom = globalUniform.fogHeightRange[layer].x;
++    const float top    = globalUniform.fogHeightRange[layer].y;
++    const float eps    = 0.001;
++
++    float hA = min(hCamera, hPoint);
++    float hB = max(hCamera, hPoint);
++    if (hB - hA < 2.0 * eps)
++    {
++        const float hMid = 0.5 * (hA + hB);
++        hA = hMid - eps;
++        hB = hMid + eps;
++    }
++
++    const float ooDH = 1.0 / (hB - hA);
++    const float a2 = clamp((top - hA) * ooDH, 0.0, 1.0);
++    const float a1 = clamp((bottom - hA) * ooDH, 0.0, 1.0);
++    float a = clamp(a2 - a1, 0.0, 1.0);
++
++    if (mode != FOG_HEIGHT_MODE_CONSTANT)
++    {
++        // depth below the top of the layer, limited to the layer
++        const float size = max(top - bottom, 0.0);
++        const float g = globalUniform.fogHeightUp[layer].w;
++        const float fA = (size - clamp(hA - bottom, 0.0, size)) * g;
++        const float fB = (size - clamp(hB - bottom, 0.0, size)) * g;
++
++        float dens;
++        if (mode == FOG_HEIGHT_MODE_LINEAR)
++        {
++            dens = 0.5 * (fA + fB);
++        }
++        else
++        {
++            // average of 1 - exp(-x) over [f0, f1]
++            float f0 = min(fA, fB);
++            float f1 = max(fA, fB);
++            if (f1 - f0 < 2.0 * eps)
++            {
++                const float fMid = 0.5 * (f0 + f1);
++                f0 = fMid - eps;
++                f1 = fMid + eps;
++            }
++            dens = 1.0 + (exp(-f1) - exp(-f0)) / (f1 - f0);
++        }
++
++        a *= clamp(dens, 0.0, 1.0);
++    }
++
++    return a;
++}
++
++// Fog factor [0..1] of a layer for a world space point.
++float fogGetFactor(uint layer, const vec3 worldPos)
++{
++    const vec3 cam = globalUniform.cameraPosition.xyz;
++
++    const float d = globalUniform.fogModes[layer].z != 0 ?
++        length(worldPos - cam) :
++        abs((globalUniform.view * vec4(worldPos, 1.0)).z);
++
++    const vec4 dist = globalUniform.fogDistance[layer];
++    const float t0 = clamp(d - dist.y, 0.0, max(dist.z - dist.y, 0.0));
++
++    const vec3 up = globalUniform.fogHeightUp[layer].xyz;
++    const float t = dist.x * t0 * fogGetHeightFactor(layer, dot(cam, up), dot(worldPos, up));
++
++    float f;
++    const int func = globalUniform.fogModes[layer].x;
++    if (func == FOG_FUNCTION_LINEAR)
++    {
++        f = clamp(t, 0.0, 1.0);
++    }
++    else if (func == FOG_FUNCTION_EXP)
++    {
++        f = 1.0 - exp(-t);
++    }
++    else
++    {
++        f = 1.0 - exp(-t * t);
++    }
++
++    return clamp(f * globalUniform.fogColor[layer].w, 0.0, 1.0);
++}
+diff --git a/Source/Shaders/RsRasterizer.vert b/Source/Shaders/RsRasterizer.vert
+index 5e7b579c6973afdea967fe631ac1f3560fc17528..a5a907ecdd1387b3184553e95f30f76a22ddeebe 100644
+--- a/Source/Shaders/RsRasterizer.vert
++++ b/Source/Shaders/RsRasterizer.vert
+@@ -26,6 +26,8 @@ layout (location = 2) in vec2 texCoord;
+ 
+ layout (location = 0) out vec4 outColor;
+ layout (location = 1) out vec2 outTexCoord;
++// clip space position, for per-fragment fog (RsRasterizerFog.frag)
++layout (location = 2) out vec4 outClipPosition;
+ 
+ layout(push_constant) uniform RasterizerVert_BT 
+ {
+@@ -47,4 +49,5 @@ void main()
+ 
+     outTexCoord = texCoord;
+     gl_Position = rasterizerVertInfo.viewProj * vec4(position, 1.0);
++    outClipPosition = gl_Position;
+ }
+diff --git a/Source/Shaders/RsRasterizerFog.frag b/Source/Shaders/RsRasterizerFog.frag
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca70241f09f459ef52effe88c12a4611d0b6ee41
+--- /dev/null
++++ b/Source/Shaders/RsRasterizerFog.frag
+@@ -0,0 +1,100 @@
++// Copyright (c) 2026 Handelsonderneming S.D. Broekhoven, trading as ITEagle Europe
++// 
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++// 
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++// 
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++// RsRasterizer.frag with distance fog (RgDrawFrameFogParams), for rasterized geometry
++// that is drawn into the final image. The final image holds tonemapped linear colour,
++// so the fog colour is used as is.
++
++#version 460
++
++layout (location = 0) in vec4 vertColor;
++layout (location = 1) in vec2 vertTexCoord;
++layout (location = 2) in vec4 vertClipPosition;
++
++layout (location = 0) out vec4 outColor;
++
++#define DESC_SET_TEXTURES 0
++#define DESC_SET_GLOBAL_UNIFORM 1
++#include "ShaderCommonGLSLFunc.h"
++#include "Fog.h"
++
++// must be identical to RasterizedPushConst::fogFlags
++#define RASTER_FOG_BLEND_NONE       0   // fog not applied
++#define RASTER_FOG_BLEND_MIX        1   // opaque or alpha-blended: blend towards the fog colour
++#define RASTER_FOG_BLEND_ADD        2   // additive: fade the contribution out
++#define RASTER_FOG_BLEND_MUL        3   // multiplicative: fade towards white
++
++layout(push_constant) uniform RasterizerFrag_BT 
++{
++    layout(offset = 64) vec4 color;
++    layout(offset = 80) uint textureIndex;
++    layout(offset = 84) uint fogFlags;
++} rasterizerFragInfo;
++
++layout (constant_id = 0) const uint alphaTest = 0;
++// if 1, the target holds gamma-encoded values (RgDrawFrameRasterizedParams::blendInGammaSpace)
++layout (constant_id = 1) const uint gammaEncodedOutput = 0;
++
++#define ALPHA_THRESHOLD 0.5
++
++void main()
++{
++    outColor = rasterizerFragInfo.color * vertColor * getTextureSample(rasterizerFragInfo.textureIndex, vertTexCoord);
++
++    if (alphaTest != 0)
++    {
++        if (outColor.a < ALPHA_THRESHOLD)
++        {
++            discard;
++        }
++    }
++
++    const uint fogBlend = rasterizerFragInfo.fogFlags;
++
++    if (fogBlend != RASTER_FOG_BLEND_NONE && globalUniform.fogLayerCount > 0)
++    {
++        vec4 viewPos = globalUniform.invProjection * vertClipPosition;
++        viewPos /= viewPos.w;
++        const vec3 worldPos = (globalUniform.invView * vec4(viewPos.xyz, 1.0)).xyz;
++
++        for (uint i = 0; i < min(globalUniform.fogLayerCount, 2u); i++)
++        {
++            const float f = fogGetFactor(i, worldPos);
++
++            if (fogBlend == RASTER_FOG_BLEND_ADD)
++            {
++                outColor.rgb *= 1.0 - f;
++            }
++            else if (fogBlend == RASTER_FOG_BLEND_MUL)
++            {
++                outColor.rgb = mix(outColor.rgb, vec3(1.0), f);
++            }
++            else
++            {
++                outColor.rgb = mix(outColor.rgb, globalUniform.fogColor[i].rgb, f);
++            }
++        }
++    }
++
++    if (gammaEncodedOutput != 0)
++    {
++        outColor.rgb = pow(max(outColor.rgb, vec3(0.0)), vec3(1.0 / 2.2));
++    }
++}
+diff --git a/Source/VulkanDevice.cpp b/Source/VulkanDevice.cpp
+index 83be6041c4ba9ebc39251bfce6bc0246939e4d71..f3f75f3e4b403cf4aff1dd2e0bdbc8597c8903c6 100644
+--- a/Source/VulkanDevice.cpp
++++ b/Source/VulkanDevice.cpp
+@@ -599,6 +599,49 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const RgDrawFrameInfo &drawI
+         gu->bloomEmissionSaturationBias = 0.0f;
+     }
+ 
++    {
++        const RgDrawFrameFogParams *fp = drawInfo.pFogParams;
++        const uint32_t count = fp != nullptr && fp->pLayers != nullptr ? std::min(fp->layerCount, (uint32_t)RG_MAX_FOG_LAYERS) : 0;
++
++        static_assert(RG_MAX_FOG_LAYERS * 4 == sizeof(ShGlobalUniform::fogColor) / sizeof(float), "");
++        static_assert(RG_FOG_FUNCTION_LINEAR == 0 && RG_FOG_FUNCTION_EXP == 1 && RG_FOG_FUNCTION_EXP2 == 2, "Must be identical to Fog.h");
++        static_assert(RG_FOG_HEIGHT_MODE_NONE == 0 && RG_FOG_HEIGHT_MODE_LAYER_CONSTANT == 1 &&
++                      RG_FOG_HEIGHT_MODE_LAYER_LINEAR == 2 && RG_FOG_HEIGHT_MODE_LAYER_EXP == 3, "Must be identical to Fog.h");
++
++        gu->fogLayerCount = count;
++        memset(gu->fogColor, 0, sizeof(gu->fogColor));
++        memset(gu->fogDistance, 0, sizeof(gu->fogDistance));
++        memset(gu->fogHeightUp, 0, sizeof(gu->fogHeightUp));
++        memset(gu->fogHeightRange, 0, sizeof(gu->fogHeightRange));
++        memset(gu->fogModes, 0, sizeof(gu->fogModes));
++
++        for (uint32_t i = 0; i < count; i++)
++        {
++            const RgFogLayer &l = fp->pLayers[i];
++
++            gu->fogColor[i * 4 + 0] = std::max(l.color.data[0], 0.0f);
++            gu->fogColor[i * 4 + 1] = std::max(l.color.data[1], 0.0f);
++            gu->fogColor[i * 4 + 2] = std::max(l.color.data[2], 0.0f);
++            gu->fogColor[i * 4 + 3] = clamp(l.maxOpacity, 0.0f, 1.0f);
++
++            gu->fogDistance[i * 4 + 0] = std::max(l.density, 0.0f);
++            gu->fogDistance[i * 4 + 1] = std::max(l.distanceStart, 0.0f);
++            gu->fogDistance[i * 4 + 2] = std::max(l.distanceEnd, gu->fogDistance[i * 4 + 1]);
++
++            gu->fogHeightUp[i * 4 + 0] = l.heightUpVector.data[0];
++            gu->fogHeightUp[i * 4 + 1] = l.heightUpVector.data[1];
++            gu->fogHeightUp[i * 4 + 2] = l.heightUpVector.data[2];
++            gu->fogHeightUp[i * 4 + 3] = std::max(l.heightGraduation, 0.0f);
++
++            gu->fogHeightRange[i * 4 + 0] = std::min(l.heightBottom, l.heightTop);
++            gu->fogHeightRange[i * 4 + 1] = std::max(l.heightBottom, l.heightTop);
++
++            gu->fogModes[i * 4 + 0] = clamp((int32_t)l.function, (int32_t)RG_FOG_FUNCTION_LINEAR, (int32_t)RG_FOG_FUNCTION_EXP2);
++            gu->fogModes[i * 4 + 1] = clamp((int32_t)l.heightMode, (int32_t)RG_FOG_HEIGHT_MODE_NONE, (int32_t)RG_FOG_HEIGHT_MODE_LAYER_EXP);
++            gu->fogModes[i * 4 + 2] = l.radialDistance ? 1 : 0;
++        }
++    }
++
+     static_assert(
+         RG_MEDIA_TYPE_VACUUM == MEDIA_TYPE_VACUUM &&
+         RG_MEDIA_TYPE_WATER == MEDIA_TYPE_WATER &&

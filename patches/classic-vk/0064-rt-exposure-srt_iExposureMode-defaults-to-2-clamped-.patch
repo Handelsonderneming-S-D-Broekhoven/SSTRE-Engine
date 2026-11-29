@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sun, 29 Nov 2026 00:30:45 +0100
+Subject: [PATCH] rt(exposure): srt_iExposureMode defaults to 2 (clamped auto),
+ fixed -1, clamp 1
+
+Lead decision for Preview3 (EXP-020c, umbrella issue #55): clamped auto
+exposure is nowhere worse than auto exposure (mode 0) on the LIGHT3
+checkpoints and halves the luminance error against raster. Preview2
+behaviour: srt_iExposureMode=0. TFE and TSE.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h | 4 ++--
+ SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h | 4 ++--
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index d63ea7afc2fd7eb04be1527e11d2bebf44a8e47e..bc9372991fc3be91766c72d67d280bb1d5ef0a43 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -168,8 +168,8 @@ struct SSRTGlobals
+   FLOAT srt_fTonemappingMaxLogLuminance = 0.0f;
+   // raster-faithful exposure (M0.1 LIGHT3): 0 = auto exposure in [min, max] (tuning/floor), 1 = fixed
+   // srt_fExposureFixed (SE raster has no eye adaptation), 2 = auto within srt_fExposureFixed +- srt_fExposureClamp
+-  INDEX srt_iExposureMode = 0;
+-  FLOAT srt_fExposureFixed = -2.0f;
++  INDEX srt_iExposureMode = 2;
++  FLOAT srt_fExposureFixed = -1.0f;
+   FLOAT srt_fExposureClamp = 1.0f;
+ 
+   INDEX srt_bFlashlightEnable = 0;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index d63ea7afc2fd7eb04be1527e11d2bebf44a8e47e..bc9372991fc3be91766c72d67d280bb1d5ef0a43 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -168,8 +168,8 @@ struct SSRTGlobals
+   FLOAT srt_fTonemappingMaxLogLuminance = 0.0f;
+   // raster-faithful exposure (M0.1 LIGHT3): 0 = auto exposure in [min, max] (tuning/floor), 1 = fixed
+   // srt_fExposureFixed (SE raster has no eye adaptation), 2 = auto within srt_fExposureFixed +- srt_fExposureClamp
+-  INDEX srt_iExposureMode = 0;
+-  FLOAT srt_fExposureFixed = -2.0f;
++  INDEX srt_iExposureMode = 2;
++  FLOAT srt_fExposureFixed = -1.0f;
+   FLOAT srt_fExposureClamp = 1.0f;
+ 
+   INDEX srt_bFlashlightEnable = 0;

@@ -1,0 +1,324 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 18:27:50 +0100
+Subject: [PATCH] debug(particles): gfx_iParticleCensus per-class particle
+ counts (TFE+TSE)
+
+gfx_iParticleCensus = N dumps, every N frames, the particle quads and
+flushes of one frame per entity class (SSTRE_PCENSUS lines), in the
+raster particle pass (after frustum/size rejection) and in the RT
+particle pass. Used to find effects that one renderer drops.
+0 (default) = off, no behaviour change.
+
+(from m01/fxp 2a0d050a)
+
+Integration: the build output Engine/Release/Engine.exp changed by this commit is dropped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Graphics/DrawPort.h     |  2 +
+ .../Engine/Graphics/DrawPort_Particles.cpp    | 48 +++++++++++++++++++
+ SamTFE/Sources/Engine/Graphics/GfxLibrary.cpp |  2 +
+ .../Sources/Engine/Raytracing/RTParticles.cpp |  7 +++
+ .../Sources/Engine/Rendering/RenderModels.cpp |  3 ++
+ SamTSE/Sources/Engine/Graphics/DrawPort.h     |  2 +
+ .../Engine/Graphics/DrawPort_Particles.cpp    | 48 +++++++++++++++++++
+ SamTSE/Sources/Engine/Graphics/GfxLibrary.cpp |  2 +
+ .../Sources/Engine/Raytracing/RTParticles.cpp |  7 +++
+ .../Sources/Engine/Rendering/RenderModels.cpp |  3 ++
+ 10 files changed, 124 insertions(+)
+
+diff --git a/SamTFE/Sources/Engine/Graphics/DrawPort.h b/SamTFE/Sources/Engine/Graphics/DrawPort.h
+index 998737cd514409d2b8910720bd1bca742a89a204..b187d0ce38ff826485eef5077c82666390609a8c 100644
+--- a/SamTFE/Sources/Engine/Graphics/DrawPort.h
++++ b/SamTFE/Sources/Engine/Graphics/DrawPort.h
+@@ -200,6 +200,8 @@ void ENGINE_API Particle_RenderQuad3D( const FLOAT3D &vPos0, const FLOAT3D &vPos
+ void ENGINE_API Particle_RenderLine( const FLOAT3D &vPos0, const FLOAT3D &vPos1, FLOAT fWidth, COLOR col);
+ void ENGINE_API Particle_Sort( BOOL b3D=FALSE);
+ void ENGINE_API Particle_Flush(void);
++// SSTRE: debug particle census (gfx_iParticleCensus)
++void ENGINE_API Particle_CensusEnd(class CEntity *pen, INDEX ctQuadsStart, INDEX ctFlushesStart);
+ 
+ 
+ 
+diff --git a/SamTFE/Sources/Engine/Graphics/DrawPort_Particles.cpp b/SamTFE/Sources/Engine/Graphics/DrawPort_Particles.cpp
+index 1c025c6583cea44ed15111779c77e9d1ed967387..57f67493b85c121d6189d4eb97753634ad8653cb 100644
+--- a/SamTFE/Sources/Engine/Graphics/DrawPort_Particles.cpp
++++ b/SamTFE/Sources/Engine/Graphics/DrawPort_Particles.cpp
+@@ -28,6 +28,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include <Engine/Templates/StaticStackArray.cpp>
+ 
+ #include <Engine/Raytracing/RTProcessing.h>
++#include <Engine/Entities/Entity.h>
++#include <Engine/Entities/EntityClass.h>
++#include <Engine/Base/Console.h>
++#include <Engine/Graphics/GfxLibrary.h>
+ 
+ extern const FLOAT *pfSinTable;
+ extern const FLOAT *pfCosTable;
+@@ -54,6 +58,48 @@ static CTextureData *_ptd = NULL;
+ static INDEX _iFrame = 0;
+ 
+ 
++// SSTRE (POC-84): debug particle census, gfx_iParticleCensus = N dumps the particle quads and flushes
++// per entity class of one frame every N frames (raster: quads after frustum/size rejection; RT: all quads)
++extern INDEX gfx_iParticleCensus;
++__extern INDEX _Particle_ctCensusQuads = 0;
++__extern INDEX _Particle_ctCensusFlushes = 0;
++struct ParticleCensusEntry { CTString strClass; INDEX ctEntities, ctFlushes, ctQuads; };
++static CStaticStackArray<ParticleCensusEntry> _aCensus;
++static INDEX _iCensusFrame = -1;
++
++void Particle_CensusEnd(CEntity *pen, INDEX ctQuadsStart, INDEX ctFlushesStart)
++{
++  if (gfx_iParticleCensus <= 0 || pen == NULL) return;
++  const INDEX iFrame = _pGfx->gl_iFrameNumber;
++  if (iFrame != _iCensusFrame) {
++    // dump the finished frame
++    if (_iCensusFrame >= 0 && (_iCensusFrame % gfx_iParticleCensus) == 0) {
++      INDEX ctQ = 0;
++      for (INDEX i = 0; i < _aCensus.Count(); i++) {
++        const ParticleCensusEntry &e = _aCensus[i];
++        if (e.ctQuads > 0) CPrintF("SSTRE_PCENSUS api=%d frame=%d class=%s ents=%d flushes=%d quads=%d\n",
++          (INDEX)_pGfx->gl_eCurrentAPI, _iCensusFrame, (const char *)e.strClass, e.ctEntities, e.ctFlushes, e.ctQuads);
++        ctQ += e.ctQuads;
++      }
++      CPrintF("SSTRE_PCENSUS_TOTAL api=%d frame=%d quads=%d\n", (INDEX)_pGfx->gl_eCurrentAPI, _iCensusFrame, ctQ);
++    }
++    _aCensus.PopAll();
++    _iCensusFrame = iFrame;
++  }
++  const INDEX ctQuads = _Particle_ctCensusQuads - ctQuadsStart;
++  const INDEX ctFlushes = _Particle_ctCensusFlushes - ctFlushesStart;
++  const CTString strClass = pen->GetClass()->ec_pdecDLLClass->dec_strName;
++  for (INDEX i = 0; i < _aCensus.Count(); i++) {
++    if (_aCensus[i].strClass == strClass) {
++      _aCensus[i].ctEntities++; _aCensus[i].ctFlushes += ctFlushes; _aCensus[i].ctQuads += ctQuads;
++      return;
++    }
++  }
++  ParticleCensusEntry &e = _aCensus.Push();
++  e.strClass = strClass; e.ctEntities = 1; e.ctFlushes = ctFlushes; e.ctQuads = ctQuads;
++}
++
++
+ 
+ // prepare particles for rendering
+ void Particle_PrepareSystem( CDrawPort *pdpDrawPort, CAnyProjection3D &prProjection)
+@@ -561,6 +607,8 @@ void Particle_Flush(void)
+ 
+   // update stats
+   const INDEX ctParticles = _avtxCommon.Count()/4;
++  _Particle_ctCensusQuads += ctParticles;
++  _Particle_ctCensusFlushes++;
+   _sfStats.IncrementCounter( CStatForm::SCI_PARTICLES, ctParticles);
+   _pGfx->gl_ctParticleTriangles += ctParticles*2;
+ 
+diff --git a/SamTFE/Sources/Engine/Graphics/GfxLibrary.cpp b/SamTFE/Sources/Engine/Graphics/GfxLibrary.cpp
+index 10560ff42e56144254074541ebcc7cd6538053e6..a1caca9e53c3fb2015c8f0bdad27be595c135f68 100644
+--- a/SamTFE/Sources/Engine/Graphics/GfxLibrary.cpp
++++ b/SamTFE/Sources/Engine/Graphics/GfxLibrary.cpp
+@@ -270,6 +270,7 @@ __extern FLOAT wld_fEdgeAdjustK          = 1.0f; //1.0001f;
+                                      
+ __extern INDEX gfx_bRenderWorld      = TRUE;
+ __extern INDEX gfx_bRenderParticles  = TRUE;
++__extern INDEX gfx_iParticleCensus   = 0; // SSTRE: debug particle census every N frames
+ __extern INDEX gfx_bRenderModels     = TRUE;
+ __extern INDEX gfx_bRenderPredicted  = FALSE;
+ __extern INDEX gfx_bRenderFog        = TRUE;
+@@ -1348,6 +1349,7 @@ void CGfxLibrary::Init(void)
+   _pShell->DeclareSymbol("           user INDEX shd_bColorize;",  (void *) &shd_bColorize);
+   
+   _pShell->DeclareSymbol("           user INDEX gfx_bRenderParticles;", (void *) &gfx_bRenderParticles);
++  _pShell->DeclareSymbol("           user INDEX gfx_iParticleCensus;", (void *) &gfx_iParticleCensus);
+   _pShell->DeclareSymbol("           user INDEX gfx_bRenderFog;", (void *) &gfx_bRenderFog);
+   _pShell->DeclareSymbol("           user INDEX gfx_bRenderWorld;", (void *) &gfx_bRenderWorld);
+   _pShell->DeclareSymbol("persistent user INDEX gfx_iLensFlareQuality;", (void *) &gfx_iLensFlareQuality);
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTParticles.cpp b/SamTFE/Sources/Engine/Raytracing/RTParticles.cpp
+index 216422f88beac639eb16bdef35dca271a212dd3e..a14465d39a8502008f7bf9cc0cfc7570adfea2da 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTParticles.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTParticles.cpp
+@@ -200,7 +200,10 @@ void RT_AddParticlesForEntity(CEntity *pTargetEntity, SSRT::Scene *pScene)
+   ASSERT(_Particle_penCurrentViewer == pViewerEntity);
+ 
+   // RT: this will call function in DrawPort_Particles.cpp
++  extern INDEX _Particle_ctCensusQuads, _Particle_ctCensusFlushes;
++  const INDEX ctCensusQ = _Particle_ctCensusQuads, ctCensusF = _Particle_ctCensusFlushes;
+   pTargetEntity->RenderParticles();
++  Particle_CensusEnd(pTargetEntity, ctCensusQ, ctCensusF); // SSTRE debug census (gfx_iParticleCensus)
+ 
+   RT_sCurrentScene = nullptr;
+   _Particle_penCurrentViewer = NULL;
+@@ -620,6 +623,10 @@ void RT_Particle_Flush()
+ {
+   if (RT_sCurrentScene != nullptr && RT_Vertices.Count() > 0)
+   {
++    extern INDEX _Particle_ctCensusQuads, _Particle_ctCensusFlushes;
++    _Particle_ctCensusQuads += RT_Vertices.Count() / 4;
++    _Particle_ctCensusFlushes++;
++
+     FLOATmatrix3D identity;
+     identity(1, 1) = 1; identity(1, 2) = 0; identity(1, 3) = 0;
+     identity(2, 1) = 0; identity(2, 2) = 1; identity(2, 3) = 0;
+diff --git a/SamTFE/Sources/Engine/Rendering/RenderModels.cpp b/SamTFE/Sources/Engine/Rendering/RenderModels.cpp
+index 94447e0a31b5fbf823acb5a43609dfed433c7f7e..c24fb9b466fa792457078a3ef40099f17c9a2fbc 100644
+--- a/SamTFE/Sources/Engine/Rendering/RenderModels.cpp
++++ b/SamTFE/Sources/Engine/Rendering/RenderModels.cpp
+@@ -740,7 +740,10 @@ void CRenderer::RenderParticles(BOOL bBackground)
+     if( (bBackground && !bIsBackground) || (!bBackground &&  bIsBackground)) continue;
+     Particle_PrepareEntity( dm.dm_fMipFactor, dm.dm_ulFlags&DMF_FOG, dm.dm_ulFlags&DMF_HAZE, re_penViewer);
+     // render particles made by this entity
++    extern INDEX _Particle_ctCensusQuads, _Particle_ctCensusFlushes;
++    const INDEX ctCensusQ = _Particle_ctCensusQuads, ctCensusF = _Particle_ctCensusFlushes;
+     en.RenderParticles();
++    Particle_CensusEnd(&en, ctCensusQ, ctCensusF); // SSTRE debug census (gfx_iParticleCensus)
+     _Particle_penCurrentViewer = NULL;
+   }
+ 
+diff --git a/SamTSE/Sources/Engine/Graphics/DrawPort.h b/SamTSE/Sources/Engine/Graphics/DrawPort.h
+index 998737cd514409d2b8910720bd1bca742a89a204..b187d0ce38ff826485eef5077c82666390609a8c 100644
+--- a/SamTSE/Sources/Engine/Graphics/DrawPort.h
++++ b/SamTSE/Sources/Engine/Graphics/DrawPort.h
+@@ -200,6 +200,8 @@ void ENGINE_API Particle_RenderQuad3D( const FLOAT3D &vPos0, const FLOAT3D &vPos
+ void ENGINE_API Particle_RenderLine( const FLOAT3D &vPos0, const FLOAT3D &vPos1, FLOAT fWidth, COLOR col);
+ void ENGINE_API Particle_Sort( BOOL b3D=FALSE);
+ void ENGINE_API Particle_Flush(void);
++// SSTRE: debug particle census (gfx_iParticleCensus)
++void ENGINE_API Particle_CensusEnd(class CEntity *pen, INDEX ctQuadsStart, INDEX ctFlushesStart);
+ 
+ 
+ 
+diff --git a/SamTSE/Sources/Engine/Graphics/DrawPort_Particles.cpp b/SamTSE/Sources/Engine/Graphics/DrawPort_Particles.cpp
+index 1c025c6583cea44ed15111779c77e9d1ed967387..57f67493b85c121d6189d4eb97753634ad8653cb 100644
+--- a/SamTSE/Sources/Engine/Graphics/DrawPort_Particles.cpp
++++ b/SamTSE/Sources/Engine/Graphics/DrawPort_Particles.cpp
+@@ -28,6 +28,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include <Engine/Templates/StaticStackArray.cpp>
+ 
+ #include <Engine/Raytracing/RTProcessing.h>
++#include <Engine/Entities/Entity.h>
++#include <Engine/Entities/EntityClass.h>
++#include <Engine/Base/Console.h>
++#include <Engine/Graphics/GfxLibrary.h>
+ 
+ extern const FLOAT *pfSinTable;
+ extern const FLOAT *pfCosTable;
+@@ -54,6 +58,48 @@ static CTextureData *_ptd = NULL;
+ static INDEX _iFrame = 0;
+ 
+ 
++// SSTRE (POC-84): debug particle census, gfx_iParticleCensus = N dumps the particle quads and flushes
++// per entity class of one frame every N frames (raster: quads after frustum/size rejection; RT: all quads)
++extern INDEX gfx_iParticleCensus;
++__extern INDEX _Particle_ctCensusQuads = 0;
++__extern INDEX _Particle_ctCensusFlushes = 0;
++struct ParticleCensusEntry { CTString strClass; INDEX ctEntities, ctFlushes, ctQuads; };
++static CStaticStackArray<ParticleCensusEntry> _aCensus;
++static INDEX _iCensusFrame = -1;
++
++void Particle_CensusEnd(CEntity *pen, INDEX ctQuadsStart, INDEX ctFlushesStart)
++{
++  if (gfx_iParticleCensus <= 0 || pen == NULL) return;
++  const INDEX iFrame = _pGfx->gl_iFrameNumber;
++  if (iFrame != _iCensusFrame) {
++    // dump the finished frame
++    if (_iCensusFrame >= 0 && (_iCensusFrame % gfx_iParticleCensus) == 0) {
++      INDEX ctQ = 0;
++      for (INDEX i = 0; i < _aCensus.Count(); i++) {
++        const ParticleCensusEntry &e = _aCensus[i];
++        if (e.ctQuads > 0) CPrintF("SSTRE_PCENSUS api=%d frame=%d class=%s ents=%d flushes=%d quads=%d\n",
++          (INDEX)_pGfx->gl_eCurrentAPI, _iCensusFrame, (const char *)e.strClass, e.ctEntities, e.ctFlushes, e.ctQuads);
++        ctQ += e.ctQuads;
++      }
++      CPrintF("SSTRE_PCENSUS_TOTAL api=%d frame=%d quads=%d\n", (INDEX)_pGfx->gl_eCurrentAPI, _iCensusFrame, ctQ);
++    }
++    _aCensus.PopAll();
++    _iCensusFrame = iFrame;
++  }
++  const INDEX ctQuads = _Particle_ctCensusQuads - ctQuadsStart;
++  const INDEX ctFlushes = _Particle_ctCensusFlushes - ctFlushesStart;
++  const CTString strClass = pen->GetClass()->ec_pdecDLLClass->dec_strName;
++  for (INDEX i = 0; i < _aCensus.Count(); i++) {
++    if (_aCensus[i].strClass == strClass) {
++      _aCensus[i].ctEntities++; _aCensus[i].ctFlushes += ctFlushes; _aCensus[i].ctQuads += ctQuads;
++      return;
++    }
++  }
++  ParticleCensusEntry &e = _aCensus.Push();
++  e.strClass = strClass; e.ctEntities = 1; e.ctFlushes = ctFlushes; e.ctQuads = ctQuads;
++}
++
++
+ 
+ // prepare particles for rendering
+ void Particle_PrepareSystem( CDrawPort *pdpDrawPort, CAnyProjection3D &prProjection)
+@@ -561,6 +607,8 @@ void Particle_Flush(void)
+ 
+   // update stats
+   const INDEX ctParticles = _avtxCommon.Count()/4;
++  _Particle_ctCensusQuads += ctParticles;
++  _Particle_ctCensusFlushes++;
+   _sfStats.IncrementCounter( CStatForm::SCI_PARTICLES, ctParticles);
+   _pGfx->gl_ctParticleTriangles += ctParticles*2;
+ 
+diff --git a/SamTSE/Sources/Engine/Graphics/GfxLibrary.cpp b/SamTSE/Sources/Engine/Graphics/GfxLibrary.cpp
+index 10560ff42e56144254074541ebcc7cd6538053e6..a1caca9e53c3fb2015c8f0bdad27be595c135f68 100644
+--- a/SamTSE/Sources/Engine/Graphics/GfxLibrary.cpp
++++ b/SamTSE/Sources/Engine/Graphics/GfxLibrary.cpp
+@@ -270,6 +270,7 @@ __extern FLOAT wld_fEdgeAdjustK          = 1.0f; //1.0001f;
+                                      
+ __extern INDEX gfx_bRenderWorld      = TRUE;
+ __extern INDEX gfx_bRenderParticles  = TRUE;
++__extern INDEX gfx_iParticleCensus   = 0; // SSTRE: debug particle census every N frames
+ __extern INDEX gfx_bRenderModels     = TRUE;
+ __extern INDEX gfx_bRenderPredicted  = FALSE;
+ __extern INDEX gfx_bRenderFog        = TRUE;
+@@ -1348,6 +1349,7 @@ void CGfxLibrary::Init(void)
+   _pShell->DeclareSymbol("           user INDEX shd_bColorize;",  (void *) &shd_bColorize);
+   
+   _pShell->DeclareSymbol("           user INDEX gfx_bRenderParticles;", (void *) &gfx_bRenderParticles);
++  _pShell->DeclareSymbol("           user INDEX gfx_iParticleCensus;", (void *) &gfx_iParticleCensus);
+   _pShell->DeclareSymbol("           user INDEX gfx_bRenderFog;", (void *) &gfx_bRenderFog);
+   _pShell->DeclareSymbol("           user INDEX gfx_bRenderWorld;", (void *) &gfx_bRenderWorld);
+   _pShell->DeclareSymbol("persistent user INDEX gfx_iLensFlareQuality;", (void *) &gfx_iLensFlareQuality);
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTParticles.cpp b/SamTSE/Sources/Engine/Raytracing/RTParticles.cpp
+index 216422f88beac639eb16bdef35dca271a212dd3e..a14465d39a8502008f7bf9cc0cfc7570adfea2da 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTParticles.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTParticles.cpp
+@@ -200,7 +200,10 @@ void RT_AddParticlesForEntity(CEntity *pTargetEntity, SSRT::Scene *pScene)
+   ASSERT(_Particle_penCurrentViewer == pViewerEntity);
+ 
+   // RT: this will call function in DrawPort_Particles.cpp
++  extern INDEX _Particle_ctCensusQuads, _Particle_ctCensusFlushes;
++  const INDEX ctCensusQ = _Particle_ctCensusQuads, ctCensusF = _Particle_ctCensusFlushes;
+   pTargetEntity->RenderParticles();
++  Particle_CensusEnd(pTargetEntity, ctCensusQ, ctCensusF); // SSTRE debug census (gfx_iParticleCensus)
+ 
+   RT_sCurrentScene = nullptr;
+   _Particle_penCurrentViewer = NULL;
+@@ -620,6 +623,10 @@ void RT_Particle_Flush()
+ {
+   if (RT_sCurrentScene != nullptr && RT_Vertices.Count() > 0)
+   {
++    extern INDEX _Particle_ctCensusQuads, _Particle_ctCensusFlushes;
++    _Particle_ctCensusQuads += RT_Vertices.Count() / 4;
++    _Particle_ctCensusFlushes++;
++
+     FLOATmatrix3D identity;
+     identity(1, 1) = 1; identity(1, 2) = 0; identity(1, 3) = 0;
+     identity(2, 1) = 0; identity(2, 2) = 1; identity(2, 3) = 0;
+diff --git a/SamTSE/Sources/Engine/Rendering/RenderModels.cpp b/SamTSE/Sources/Engine/Rendering/RenderModels.cpp
+index 94447e0a31b5fbf823acb5a43609dfed433c7f7e..c24fb9b466fa792457078a3ef40099f17c9a2fbc 100644
+--- a/SamTSE/Sources/Engine/Rendering/RenderModels.cpp
++++ b/SamTSE/Sources/Engine/Rendering/RenderModels.cpp
+@@ -740,7 +740,10 @@ void CRenderer::RenderParticles(BOOL bBackground)
+     if( (bBackground && !bIsBackground) || (!bBackground &&  bIsBackground)) continue;
+     Particle_PrepareEntity( dm.dm_fMipFactor, dm.dm_ulFlags&DMF_FOG, dm.dm_ulFlags&DMF_HAZE, re_penViewer);
+     // render particles made by this entity
++    extern INDEX _Particle_ctCensusQuads, _Particle_ctCensusFlushes;
++    const INDEX ctCensusQ = _Particle_ctCensusQuads, ctCensusF = _Particle_ctCensusFlushes;
+     en.RenderParticles();
++    Particle_CensusEnd(&en, ctCensusQ, ctCensusF); // SSTRE debug census (gfx_iParticleCensus)
+     _Particle_penCurrentViewer = NULL;
+   }
+ 

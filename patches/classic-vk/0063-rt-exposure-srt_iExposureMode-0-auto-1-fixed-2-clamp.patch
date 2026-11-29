@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 23:46:21 +0100
+Subject: [PATCH] rt(exposure): srt_iExposureMode (0 auto, 1 fixed, 2 clamped
+ auto) around srt_fExposureFixed; default 0
+
+SE raster has no eye adaptation. The mode is applied per frame on top of the
+per-level tonemapping tuning keys, so level changes cannot reset it.
+
+(from m01/light3 a20c0764)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp      | 14 ++++++++++++++
+ SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h |  5 +++++
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp      | 14 ++++++++++++++
+ SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h |  5 +++++
+ 4 files changed, 38 insertions(+)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index c3586abd1efbeb51cdb730320e4d000ee5d174fa..6a1131162cbb1dd094425a34a277f74b81350444 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -66,6 +66,9 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fTonemappingWhitePoint;", &_srtGlobals.srt_fTonemappingWhitePoint);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fTonemappingMinLogLuminance;", &_srtGlobals.srt_fTonemappingMinLogLuminance);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fExposureFloor;", &_srtGlobals.srt_fExposureFloor);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iExposureMode;", &_srtGlobals.srt_iExposureMode);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fExposureFixed;", &_srtGlobals.srt_fExposureFixed);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fExposureClamp;", &_srtGlobals.srt_fExposureClamp);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fTonemappingMaxLogLuminance;", &_srtGlobals.srt_fTonemappingMaxLogLuminance);
+   _pShell->DeclareSymbol("           user INDEX srt_bShowGradients;", &_srtGlobals.srt_bShowGradients);
+   _pShell->DeclareSymbol("           user INDEX srt_bShowMotionVectors;", &_srtGlobals.srt_bShowMotionVectors);
+@@ -670,6 +673,17 @@ void SSRT::SSRTMain::EndFrame()
+   tmParams.luminanceWhitePoint = _srtGlobals.srt_fTonemappingWhitePoint;
+   tmParams.minLogLuminance = _srtGlobals.srt_fTonemappingMinLogLuminance;
+   tmParams.maxLogLuminance = _srtGlobals.srt_fTonemappingMaxLogLuminance;
++  // applied per frame, after the per-level tuning keys, so level changes cannot reset it
++  if (_srtGlobals.srt_iExposureMode == 1)
++  {
++    tmParams.minLogLuminance = tmParams.maxLogLuminance = _srtGlobals.srt_fExposureFixed;
++  }
++  else if (_srtGlobals.srt_iExposureMode == 2)
++  {
++    const float w = (_srtGlobals.srt_fExposureClamp > 0.0f ? _srtGlobals.srt_fExposureClamp : 0.0f);
++    tmParams.minLogLuminance = _srtGlobals.srt_fExposureFixed - w;
++    tmParams.maxLogLuminance = _srtGlobals.srt_fExposureFixed + w;
++  }
+ 
+ 
+   RgDrawFrameBloomParams blParams = {};
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index d7767d195d30b5f7ab3fd3a36285d4a7bcd06d51..d63ea7afc2fd7eb04be1527e11d2bebf44a8e47e 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -166,6 +166,11 @@ struct SSRTGlobals
+   // on some dim interiors but darker than raster on TSE 3_1 and tint TFE 03 (EXP-020b)
+   FLOAT srt_fExposureFloor = -4.0f;
+   FLOAT srt_fTonemappingMaxLogLuminance = 0.0f;
++  // raster-faithful exposure (M0.1 LIGHT3): 0 = auto exposure in [min, max] (tuning/floor), 1 = fixed
++  // srt_fExposureFixed (SE raster has no eye adaptation), 2 = auto within srt_fExposureFixed +- srt_fExposureClamp
++  INDEX srt_iExposureMode = 0;
++  FLOAT srt_fExposureFixed = -2.0f;
++  FLOAT srt_fExposureClamp = 1.0f;
+ 
+   INDEX srt_bFlashlightEnable = 0;
+   INDEX srt_bFlashlightEnableTutorial = 0;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index c3586abd1efbeb51cdb730320e4d000ee5d174fa..6a1131162cbb1dd094425a34a277f74b81350444 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -66,6 +66,9 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fTonemappingWhitePoint;", &_srtGlobals.srt_fTonemappingWhitePoint);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fTonemappingMinLogLuminance;", &_srtGlobals.srt_fTonemappingMinLogLuminance);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fExposureFloor;", &_srtGlobals.srt_fExposureFloor);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iExposureMode;", &_srtGlobals.srt_iExposureMode);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fExposureFixed;", &_srtGlobals.srt_fExposureFixed);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fExposureClamp;", &_srtGlobals.srt_fExposureClamp);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fTonemappingMaxLogLuminance;", &_srtGlobals.srt_fTonemappingMaxLogLuminance);
+   _pShell->DeclareSymbol("           user INDEX srt_bShowGradients;", &_srtGlobals.srt_bShowGradients);
+   _pShell->DeclareSymbol("           user INDEX srt_bShowMotionVectors;", &_srtGlobals.srt_bShowMotionVectors);
+@@ -670,6 +673,17 @@ void SSRT::SSRTMain::EndFrame()
+   tmParams.luminanceWhitePoint = _srtGlobals.srt_fTonemappingWhitePoint;
+   tmParams.minLogLuminance = _srtGlobals.srt_fTonemappingMinLogLuminance;
+   tmParams.maxLogLuminance = _srtGlobals.srt_fTonemappingMaxLogLuminance;
++  // applied per frame, after the per-level tuning keys, so level changes cannot reset it
++  if (_srtGlobals.srt_iExposureMode == 1)
++  {
++    tmParams.minLogLuminance = tmParams.maxLogLuminance = _srtGlobals.srt_fExposureFixed;
++  }
++  else if (_srtGlobals.srt_iExposureMode == 2)
++  {
++    const float w = (_srtGlobals.srt_fExposureClamp > 0.0f ? _srtGlobals.srt_fExposureClamp : 0.0f);
++    tmParams.minLogLuminance = _srtGlobals.srt_fExposureFixed - w;
++    tmParams.maxLogLuminance = _srtGlobals.srt_fExposureFixed + w;
++  }
+ 
+ 
+   RgDrawFrameBloomParams blParams = {};
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index d7767d195d30b5f7ab3fd3a36285d4a7bcd06d51..d63ea7afc2fd7eb04be1527e11d2bebf44a8e47e 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -166,6 +166,11 @@ struct SSRTGlobals
+   // on some dim interiors but darker than raster on TSE 3_1 and tint TFE 03 (EXP-020b)
+   FLOAT srt_fExposureFloor = -4.0f;
+   FLOAT srt_fTonemappingMaxLogLuminance = 0.0f;
++  // raster-faithful exposure (M0.1 LIGHT3): 0 = auto exposure in [min, max] (tuning/floor), 1 = fixed
++  // srt_fExposureFixed (SE raster has no eye adaptation), 2 = auto within srt_fExposureFixed +- srt_fExposureClamp
++  INDEX srt_iExposureMode = 0;
++  FLOAT srt_fExposureFixed = -2.0f;
++  FLOAT srt_fExposureClamp = 1.0f;
+ 
+   INDEX srt_bFlashlightEnable = 0;
+   INDEX srt_bFlashlightEnableTutorial = 0;

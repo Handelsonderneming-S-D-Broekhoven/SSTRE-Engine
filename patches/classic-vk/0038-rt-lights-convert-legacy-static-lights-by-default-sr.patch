@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 19:35:16 +0100
+Subject: [PATCH] rt(lights): convert legacy static lights by default
+ (srt_iLegacyLights = 3)
+
+EXP-020: with the conversion, the TSE 1_2_Palenque start cave, TFE Tomb of
+Ramses and Sewers starts and TSE Gothic Castle / Palenque starts are lit in
+RT close to raster radiance at a fixed exposure. Outdoor starts (TFE 01,
+TSE 1_0) are unchanged. The 1_2 demo runs about 3 % slower (indicative,
+not quiet mode). srt_iLegacyLights = 0 restores the Serious-Engine-RT
+behaviour.
+
+(from m01/light 3c482c98)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h | 3 ++-
+ SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h | 3 ++-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 939beac84c5d14257e454891a50d458090a2f917..a39c6699f00135943ecaa7ce54f9f252c9795357 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -81,7 +81,8 @@ struct SSRTGlobals
+   // whitelist (cutscene_light) names them; raster bakes them into the brush shadow maps.
+   // bit 0: shadow-casting point lights (Light type "Point" / "Strong point")
+   // bit 1: fill lights without LSF_CASTSHADOWS (Light type "Ambient" / "Strong ambient")
+-  INDEX srt_iLegacyLights = 0;
++  // default 3 since M0.1 (EXP-020): relights interiors, no change outdoors, ~3 % FPS on 1_2
++  INDEX srt_iLegacyLights = 3;
+   FLOAT srt_fLegacyPointLightIntensity = 1.0f;
+   FLOAT srt_fLegacyAmbientLightIntensity = 1.0f;
+   FLOAT srt_fLegacyAmbientLightRadiusMultiplier = 0.25f;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 939beac84c5d14257e454891a50d458090a2f917..a39c6699f00135943ecaa7ce54f9f252c9795357 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -81,7 +81,8 @@ struct SSRTGlobals
+   // whitelist (cutscene_light) names them; raster bakes them into the brush shadow maps.
+   // bit 0: shadow-casting point lights (Light type "Point" / "Strong point")
+   // bit 1: fill lights without LSF_CASTSHADOWS (Light type "Ambient" / "Strong ambient")
+-  INDEX srt_iLegacyLights = 0;
++  // default 3 since M0.1 (EXP-020): relights interiors, no change outdoors, ~3 % FPS on 1_2
++  INDEX srt_iLegacyLights = 3;
+   FLOAT srt_fLegacyPointLightIntensity = 1.0f;
+   FLOAT srt_fLegacyAmbientLightIntensity = 1.0f;
+   FLOAT srt_fLegacyAmbientLightRadiusMultiplier = 0.25f;

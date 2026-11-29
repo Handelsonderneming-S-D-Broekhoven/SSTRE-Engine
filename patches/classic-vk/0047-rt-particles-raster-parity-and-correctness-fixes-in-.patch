@@ -1,0 +1,833 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 17:46:20 +0100
+Subject: [PATCH] rt(particles): raster-parity and correctness fixes in the RT
+ particle pass (TFE+TSE)
+
+All behind non-persistent cvars (1 = new behaviour, 0 = Serious-Engine-RT behaviour):
+- srt_bParticleLineFix: Particle_RenderLine quads had a width of
+  width*sin(angle between the line and the camera forward), so trails and
+  sparks that point along the view (rocket and cannonball trails, bullet
+  sprays, rain) collapsed. Now unit width, perpendicular to the line and
+  the eye vector, as in the raster path.
+- srt_bParticleColorFix: the alpha-tested (ray-traced) particle path read
+  the GFXColor (bytes R,G,B,A) with ColorToRGBA (COLOR 0xRRGGBBAA), which
+  swapped the channels; PBT_TRANSPARENT was uploaded as blend ZERO/ONE
+  (invisible) and is now traced as alpha-tested.
+- srt_bParticleSort: Particle_Sort() was a no-op in RT; it now sorts the
+  quads of the flush back to front.
+- srt_bParticleRasterParity: entities whose model fails the angular-size
+  culling still emit their particles (the raster renderer draws particles
+  of every entity in a rendered sector); hidden entities emit none; the
+  per-entity mip factor (MipFactor + AdjustMipFactor) replaces the
+  constant 4.0 that changed sizes and LOD fades of many effects.
+- srt_iParticleStats N: prints particle upload statistics every N frames.
+- srt_bParticlesFirstPerson: used by the TSE game code (next commit).
+
+Raster paths are unchanged (only Particle_Sort routes to RT under GAT_RT).
+
+(from m01/fxp 0a85734c)
+
+Integration: the 48 build outputs this commit added by mistake (generated .es/flex/bison
+sources and Engine/Release artifacts) are dropped; no source change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Engine/Graphics/DrawPort_Particles.cpp    |   1 +
+ .../Engine/Graphics/Gfx_RayTracing.cpp        |   2 +
+ .../Engine/Raytracing/RTModelCulling.cpp      |   9 +
+ .../Sources/Engine/Raytracing/RTParticles.cpp | 245 +++++++++++++++++-
+ .../Sources/Engine/Raytracing/RTProcessing.h  |   2 +
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     |   3 +
+ .../Engine/Graphics/DrawPort_Particles.cpp    |   1 +
+ .../Engine/Graphics/Gfx_RayTracing.cpp        |   2 +
+ .../Engine/Raytracing/RTModelCulling.cpp      |   9 +
+ .../Sources/Engine/Raytracing/RTParticles.cpp | 245 +++++++++++++++++-
+ .../Sources/Engine/Raytracing/RTProcessing.h  |   2 +
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     |   3 +
+ 12 files changed, 504 insertions(+), 20 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Graphics/DrawPort_Particles.cpp b/SamTFE/Sources/Engine/Graphics/DrawPort_Particles.cpp
+index 0ba0e7f5b4bf5c519aab17224c7d630371f54437..1c025c6583cea44ed15111779c77e9d1ed967387 100644
+--- a/SamTFE/Sources/Engine/Graphics/DrawPort_Particles.cpp
++++ b/SamTFE/Sources/Engine/Graphics/DrawPort_Particles.cpp
+@@ -639,6 +639,7 @@ void Particle_Sort( BOOL b3D/*=FALSE*/)
+ {
+   if (_pGfx->gl_eCurrentAPI == GAT_RT)
+   {
++    RT_Particle_Sort(b3D);
+     return;
+   }
+ 
+diff --git a/SamTFE/Sources/Engine/Graphics/Gfx_RayTracing.cpp b/SamTFE/Sources/Engine/Graphics/Gfx_RayTracing.cpp
+index 307f2a41f4cefa2951a1c5e8739c14fee87cc9ef..d47ceb1f4724ad2a9f0e857ef1f827293aa77a58 100644
+--- a/SamTFE/Sources/Engine/Graphics/Gfx_RayTracing.cpp
++++ b/SamTFE/Sources/Engine/Graphics/Gfx_RayTracing.cpp
+@@ -49,6 +49,8 @@ void RT_Particle_RenderSquare(const FLOAT3D &vPos, FLOAT fSize, ANGLE aRotation,
+ void RT_Particle_RenderLine(const FLOAT3D &vPos0, const FLOAT3D &vPos1, FLOAT fWidth, COLOR col) {}
+ void RT_Particle_RenderQuad3D(const FLOAT3D &vPos0, const FLOAT3D &vPos1, const FLOAT3D &vPos2, const FLOAT3D &vPos3, COLOR col) {}
+ void RT_Particle_Flush() {}
++void RT_Particle_Sort(BOOL b3D) {}
++void RT_Particle_DeclareShellSymbols() {}
+ #else // SE1_RAYTRACING
+ 
+ #include <Engine/Graphics/Vulkan/SvkMain.h>
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp b/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp
+index e698f6c2cc0c2e468f3b50b314d9c07baad4cd90..f662df655456cd4abeffaf9291a8ee4a0855deda 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp
+@@ -169,6 +169,15 @@ static void RT_AddEntitiesInSector(CBrushSector *pbscSectorInside, CEntity **pen
+       {
+         if (!RT_TestModel(pen, pScene))
+         {
++          // SSTRE (POC-84): the raster renderer draws the particles of every entity in a rendered sector,
++          // whatever the size of its model (rocket trails, fire and smoke emitters with small models)
++          extern INDEX srt_bParticleRasterParity;
++          if (srt_bParticleRasterParity && !(pen->en_ulFlags & ENF_INRENDERING))
++          {
++            pen->en_ulFlags |= ENF_INRENDERING;
++            RT_AddParticlesForEntity(pen, pScene);
++            RT_saAddedModels.Push() = pen;
++          }
+           continue;
+         }
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTParticles.cpp b/SamTFE/Sources/Engine/Raytracing/RTParticles.cpp
+index af0dbc978dfb5724fe661623d1ad9965e75228ff..216422f88beac639eb16bdef35dca271a212dd3e 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTParticles.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTParticles.cpp
+@@ -25,6 +25,11 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include <Engine/World/World.h>
+ 
+ #include <Engine/Templates/DynamicContainer.cpp>
++#include <Engine/Base/Shell.h>
++#include <Engine/Base/Timer.h>
++#include <Engine/Graphics/GfxLibrary.h>
++
++#include <algorithm>
+ 
+ 
+ extern INDEX gfx_bRenderParticles;
+@@ -66,6 +71,82 @@ static CAnyProjection3D RT_pEmptyProjection = {};
+ static SSRT::Scene *RT_sCurrentScene;
+ 
+ 
++// SSTRE (POC-84, EXP-022): particle correctness switches for the RT particle pass.
++// 0 restores the Serious-Engine-RT behaviour of each item.
++// line quads: unit width perpendicular to the line and the eye vector (was: not normalised, camera forward)
++INDEX srt_bParticleLineFix = 1;
++// ray-traced (alpha-tested) particle colour: GFXColor byte order; PBT_TRANSPARENT drawn as alpha-tested
++INDEX srt_bParticleColorFix = 1;
++// Particle_Sort() is honoured in RT (back-to-front inside one flush, like the raster path)
++INDEX srt_bParticleSort = 1;
++// particles of an entity are kept when its model is culled by srt_fCullingMinAngularSize,
++// and hidden entities (ENF_HIDDEN) emit no particles (both as in the raster renderer)
++INDEX srt_bParticleRasterParity = 1;
++// first-person chainsaw particles (TSE): drawn by CPlayer::RenderParticles in the RT particle pass
++INDEX srt_bParticlesFirstPerson = 1;
++// print particle upload statistics every N frames (0 = off)
++INDEX srt_iParticleStats = 0;
++
++static struct
++{
++  INDEX iLastFrame = -1;
++  INDEX ctFrames = 0;
++  INDEX ctEntities = 0;
++  INDEX ctFlushesRaster = 0;
++  INDEX ctFlushesTraced = 0;
++  INDEX ctQuadsRaster = 0;
++  INDEX ctQuadsTraced = 0;
++  INDEX ctMaxQuadsFrame = 0;
++  INDEX ctQuadsFrame = 0;
++  double dCpuSeconds = 0.0;
++} RT_stats;
++
++void RT_Particle_DeclareShellSymbols()
++{
++  _pShell->DeclareSymbol("user INDEX srt_bParticleLineFix;", &srt_bParticleLineFix);
++  _pShell->DeclareSymbol("user INDEX srt_bParticleColorFix;", &srt_bParticleColorFix);
++  _pShell->DeclareSymbol("user INDEX srt_bParticleSort;", &srt_bParticleSort);
++  _pShell->DeclareSymbol("user INDEX srt_bParticleRasterParity;", &srt_bParticleRasterParity);
++  _pShell->DeclareSymbol("user INDEX srt_bParticlesFirstPerson;", &srt_bParticlesFirstPerson);
++  _pShell->DeclareSymbol("user INDEX srt_iParticleStats;", &srt_iParticleStats);
++}
++
++static void RT_Particle_StatsFrame()
++{
++  if (srt_iParticleStats <= 0)
++  {
++    return;
++  }
++
++  const INDEX iFrame = _pGfx->gl_iFrameNumber;
++  if (iFrame == RT_stats.iLastFrame)
++  {
++    return;
++  }
++
++  RT_stats.iLastFrame = iFrame;
++  RT_stats.ctMaxQuadsFrame = Max(RT_stats.ctMaxQuadsFrame, RT_stats.ctQuadsFrame);
++  RT_stats.ctQuadsFrame = 0;
++  RT_stats.ctFrames++;
++
++  if (RT_stats.ctFrames >= srt_iParticleStats)
++  {
++    const double n = (double)RT_stats.ctFrames;
++    const double quadBytes = 4.0 * sizeof(RgRasterizedGeometryVertexStruct) + 6.0 * sizeof(INDEX);
++    CPrintF("SSTRE_PARTICLES frames=%d entities/f=%.1f rasterFlushes/f=%.1f tracedFlushes/f=%.1f "
++            "rasterQuads/f=%.1f tracedQuads/f=%.1f maxQuads=%d uploadKB/f=%.1f cpu_ms/f=%.3f\n",
++            RT_stats.ctFrames, RT_stats.ctEntities / n, RT_stats.ctFlushesRaster / n, RT_stats.ctFlushesTraced / n,
++            RT_stats.ctQuadsRaster / n, RT_stats.ctQuadsTraced / n, RT_stats.ctMaxQuadsFrame,
++            (RT_stats.ctQuadsRaster + RT_stats.ctQuadsTraced) * quadBytes / n / 1024.0,
++            RT_stats.dCpuSeconds * 1000.0 / n);
++
++    const INDEX iKeep = RT_stats.iLastFrame;
++    RT_stats = {};
++    RT_stats.iLastFrame = iKeep;
++  }
++}
++
++
+ void RT_AddParticlesForEntity(CEntity *pTargetEntity, SSRT::Scene *pScene)
+ {
+   CEntity *pViewerEntity = pScene->GetViewerEntity();
+@@ -75,6 +156,15 @@ void RT_AddParticlesForEntity(CEntity *pTargetEntity, SSRT::Scene *pScene)
+     return;
+   }
+ 
++  // SSTRE: the raster renderer adds no hidden entity (CRenderer::AddModelEntity), so it draws no particles of it
++  if (srt_bParticleRasterParity && (pTargetEntity->en_ulFlags & ENF_HIDDEN))
++  {
++    return;
++  }
++
++  RT_Particle_StatsFrame();
++  const CTimerValue tvStart = srt_iParticleStats > 0 ? _pTimer->GetHighPrecisionTimer() : CTimerValue((__int64)0);
++
+   ASSERT(!RT_pEmptyProjection.IsSimple() && !RT_pEmptyProjection.IsIsometric() && 
+          !RT_pEmptyProjection.IsParallel() && !RT_pEmptyProjection.IsPerspective());
+ 
+@@ -88,7 +178,25 @@ void RT_AddParticlesForEntity(CEntity *pTargetEntity, SSRT::Scene *pScene)
+ 
+   RT_sCurrentScene = pScene;
+ 
+-  Particle_PrepareEntity(4.0f, 0, 0, pViewerEntity);
++  // SSTRE: the raster renderer passes the entity's mip factor (CRenderer::AddModelEntity:
++  // MipFactor of the view-space distance, then CEntity::AdjustMipFactor). Many particle effects use it
++  // for their level of detail or size (blood spray size, LOD fade-outs, Particles_Death visibility ...).
++  // Serious-Engine-RT used a constant 4.0 for every entity.
++  FLOAT fMipFactor = 4.0f;
++  if (srt_bParticleRasterParity)
++  {
++    CAnyProjection3D &apr = RT_bCurrentIsBackground ? pScene->GetSEProjectionBackground() : pScene->GetSEProjection();
++    if (apr.IsPerspective() || apr.IsIsometric() || apr.IsParallel() || apr.IsSimple())
++    {
++      FLOAT3D vHandle;
++      apr->PreClip(pTargetEntity->en_plPlacement.pl_PositionVector, vHandle);
++      const FLOAT fDistance = vHandle(3) + pTargetEntity->GetDepthSortOffset();
++      fMipFactor = apr->MipFactor(fDistance);
++      pTargetEntity->AdjustMipFactor(fMipFactor);
++    }
++  }
++
++  Particle_PrepareEntity(fMipFactor, 0, 0, pViewerEntity);
+   ASSERT(_Particle_penCurrentViewer == pViewerEntity);
+ 
+   // RT: this will call function in DrawPort_Particles.cpp
+@@ -104,6 +212,12 @@ void RT_AddParticlesForEntity(CEntity *pTargetEntity, SSRT::Scene *pScene)
+     RT_ulCurrentFlushIndex = RT_FLUSH_INDEX_BASE;
+     RT_bCurrentIsBackground = false;
+   }
++
++  if (srt_iParticleStats > 0)
++  {
++    RT_stats.ctEntities++;
++    RT_stats.dCpuSeconds += (_pTimer->GetHighPrecisionTimer() - tvStart).GetSeconds();
++  }
+ }
+ 
+ 
+@@ -335,12 +449,47 @@ void RT_Particle_RenderLine(const FLOAT3D &a, const FLOAT3D &b, FLOAT width, COL
+   COLOR col0, col1;
+   col0 = col1 = col;
+ 
+-  FLOAT3D lineDir = (b - a).Normalize();
+-  FLOAT3D viewDir = RT_GetViewDirection();
++  FLOAT3D cross;
++
++  if (srt_bParticleLineFix)
++  {
++    // SSTRE: like the raster path (DrawPort_Particles.cpp), the quad has the same width from every angle:
++    // offset perpendicular to the line and to the eye vector, normalised
++    FLOAT3D vLine = b - a;
++    const FLOAT fLineLength = vLine.Length();
++    if (fLineLength < 0.0001f)
++    {
++      return;
++    }
++    vLine /= fLineLength;
++
++    FLOAT3D vToEye = RT_sCurrentScene->GetCameraPosition() - (a + b) * 0.5f;
++    cross = vLine * vToEye;
++    FLOAT fCrossLength = cross.Length();
++
++    if (fCrossLength < 0.0001f)
++    {
++      // looking exactly along the line
++      cross = vLine * RT_GetViewDirection();
++      fCrossLength = cross.Length();
++
++      if (fCrossLength < 0.0001f)
++      {
++        return;
++      }
++    }
++
++    cross *= width / fCrossLength;
++  }
++  else
++  {
++    FLOAT3D lineDir = (b - a).Normalize();
++    FLOAT3D viewDir = RT_GetViewDirection();
+ 
+-  // perpendicular
+-  FLOAT3D cross = lineDir * viewDir;
+-  cross *= width;
++    // perpendicular
++    cross = lineDir * viewDir;
++    cross *= width;
++  }
+ 
+   // shift by width to opposite direction to make a quad
+   FLOAT3D a0 = a + cross;
+@@ -415,6 +564,58 @@ void RT_Particle_RenderQuad3D(const FLOAT3D &vPos0, const FLOAT3D &vPos1, const
+ }
+ 
+ 
++// sorts particles by distance (SSTRE: RT counterpart of Particle_Sort, farthest first)
++void RT_Particle_Sort(BOOL b3D)
++{
++  if (!srt_bParticleSort || RT_sCurrentScene == nullptr)
++  {
++    return;
++  }
++
++  const INDEX ctQuads = RT_Vertices.Count() / 4;
++  if (ctQuads <= 1)
++  {
++    return;
++  }
++
++  const FLOAT3D vCamPos = RT_sCurrentScene->GetCameraPosition();
++  const FLOAT3D vCamZ = RT_GetViewDirection();
++
++  struct QuadKey { FLOAT fDepth; INDEX iQuad; };
++  static CStaticStackArray<QuadKey> aKeys;
++  static CStaticStackArray<RgRasterizedGeometryVertexStruct> aSorted;
++  aKeys.PopAll();
++  aSorted.PopAll();
++
++  QuadKey *pKeys = aKeys.Push(ctQuads);
++  for (INDEX i = 0; i < ctQuads; i++)
++  {
++    // raster: Z of the first vertex (squares, lines) or the mean Z of the 4 vertices (3D quads);
++    // here the centre of the quad is used for both
++    const RgRasterizedGeometryVertexStruct *v = &RT_Vertices[i * 4];
++    FLOAT3D c(0, 0, 0);
++    for (INDEX k = 0; k < 4; k++)
++    {
++      c += FLOAT3D(v[k].position[0], v[k].position[1], v[k].position[2]);
++    }
++    c *= 0.25f;
++
++    // the camera looks along -z of its rotation, so this is the distance in front of it
++    pKeys[i].fDepth = -((c - vCamPos) % vCamZ);
++    pKeys[i].iQuad = i;
++  }
++
++  std::stable_sort(pKeys, pKeys + ctQuads, [](const QuadKey &l, const QuadKey &r) { return l.fDepth > r.fDepth; });
++
++  RgRasterizedGeometryVertexStruct *pDst = aSorted.Push(ctQuads * 4);
++  for (INDEX i = 0; i < ctQuads; i++)
++  {
++    memcpy(&pDst[i * 4], &RT_Vertices[pKeys[i].iQuad * 4], 4 * sizeof(RgRasterizedGeometryVertexStruct));
++  }
++  memcpy(&RT_Vertices[0], pDst, ctQuads * 4 * sizeof(RgRasterizedGeometryVertexStruct));
++}
++
++
+ void RT_Particle_Flush()
+ {
+   if (RT_sCurrentScene != nullptr && RT_Vertices.Count() > 0)
+@@ -426,9 +627,21 @@ void RT_Particle_Flush()
+ 
+     bool isSky = RT_bCurrentIsBackground;
+ 
+-    bool isRasterized = 
+-      isSky ||
+-      !RT_sCurrentScene->GetCustomInfo()->IsAlphaTestForcedForParticles(RT_ptd);
++    // SSTRE: PBT_TRANSPARENT is an alpha-tested, depth-writing blend in the raster path;
++    // the rasterized RT path has no alpha test (it got blend ZERO/ONE = invisible), so trace it
++    const bool isAlphaTested =
++      RT_sCurrentScene->GetCustomInfo()->IsAlphaTestForcedForParticles(RT_ptd) ||
++      (srt_bParticleColorFix && RT_bAlphaTest);
++
++    bool isRasterized = isSky || !isAlphaTested;
++
++    if (srt_iParticleStats > 0)
++    {
++      const INDEX ctQuads = RT_Vertices.Count() / 4;
++      RT_stats.ctQuadsFrame += ctQuads;
++      if (isRasterized) { RT_stats.ctFlushesRaster++; RT_stats.ctQuadsRaster += ctQuads; }
++      else              { RT_stats.ctFlushesTraced++; RT_stats.ctQuadsTraced += ctQuads; }
++    }
+ 
+     if (isRasterized)
+     {
+@@ -488,7 +701,19 @@ void RT_Particle_Flush()
+       info.textureFrames[0] = RT_iFrame;
+ 
+       UBYTE r, g, b, a;
+-      ColorToRGBA(pSrc[0].packedColor, r, g, b, a);
++      if (srt_bParticleColorFix)
++      {
++        // SSTRE: packedColor is a GFXColor (bytes R,G,B,A in memory, i.e. 0xAABBGGRR), not a COLOR (0xRRGGBBAA)
++        const ULONG ul = pSrc[0].packedColor;
++        r = (UBYTE)(ul & 0xFF);
++        g = (UBYTE)((ul >> 8) & 0xFF);
++        b = (UBYTE)((ul >> 16) & 0xFF);
++        a = (UBYTE)((ul >> 24) & 0xFF);
++      }
++      else
++      {
++        ColorToRGBA(pSrc[0].packedColor, r, g, b, a);
++      }
+       info.color = { r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f };
+ 
+       info.isSky = false;
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTProcessing.h b/SamTFE/Sources/Engine/Raytracing/RTProcessing.h
+index 0b5a9e78adea9d4dbcadecbd046be272c104a8a7..ee09d385fb6a94566815007552a04bfbd33e2e01 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTProcessing.h
++++ b/SamTFE/Sources/Engine/Raytracing/RTProcessing.h
+@@ -53,6 +53,8 @@ void RT_Particle_RenderSquare(const FLOAT3D &vPos, FLOAT fSize, ANGLE aRotation,
+ void RT_Particle_RenderLine(const FLOAT3D &vPos0, const FLOAT3D &vPos1, FLOAT fWidth, COLOR col);
+ void RT_Particle_RenderQuad3D(const FLOAT3D &vPos0, const FLOAT3D &vPos1, const FLOAT3D &vPos2, const FLOAT3D &vPos3, COLOR col);
+ void RT_Particle_Flush();
++void RT_Particle_Sort(BOOL b3D);
++void RT_Particle_DeclareShellSymbols();
+ 
+ void RT_SetCustomInfoForTextures(SSRT::CustomInfo *pCustomInfo);
+ unsigned RT_SetTextureAsCurrent(CTextureData *textureData, SSRT::TextureUploader *uploader);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index 05bd37456ed91fbb465918bd0b4d4353d1420957..673ccf30f7d6d6dc757b9a58c62b2e2e26cc2002 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -33,6 +33,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ 
+ extern SSRT::SSRTGlobals _srtGlobals = SSRT::SSRTGlobals();
+ 
++void RT_Particle_DeclareShellSymbols(); // RTParticles.cpp (SSTRE, POC-84)
++
+ 
+ void SSRT::SSRTMain::InitShellVariables()
+ {
+@@ -170,6 +172,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_bWeaponUseOriginalNormals;", &_srtGlobals.srt_bWeaponUseOriginalNormals);
+ 
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fParticlesAlphaMultiplier;", &_srtGlobals.srt_fParticlesAlphaMultiplier);
++  RT_Particle_DeclareShellSymbols(); // SSTRE (POC-84)
+ 
+   _pShell->DeclareSymbol("           user FLOAT srt_vAnimatedSunTargetEuler[3];", &_srtGlobals.srt_vAnimatedSunTargetEuler);
+   _pShell->DeclareSymbol("           user INDEX srt_bAnimatedSunRestart;", &_srtGlobals.srt_bAnimatedSunRestart);
+diff --git a/SamTSE/Sources/Engine/Graphics/DrawPort_Particles.cpp b/SamTSE/Sources/Engine/Graphics/DrawPort_Particles.cpp
+index 0ba0e7f5b4bf5c519aab17224c7d630371f54437..1c025c6583cea44ed15111779c77e9d1ed967387 100644
+--- a/SamTSE/Sources/Engine/Graphics/DrawPort_Particles.cpp
++++ b/SamTSE/Sources/Engine/Graphics/DrawPort_Particles.cpp
+@@ -639,6 +639,7 @@ void Particle_Sort( BOOL b3D/*=FALSE*/)
+ {
+   if (_pGfx->gl_eCurrentAPI == GAT_RT)
+   {
++    RT_Particle_Sort(b3D);
+     return;
+   }
+ 
+diff --git a/SamTSE/Sources/Engine/Graphics/Gfx_RayTracing.cpp b/SamTSE/Sources/Engine/Graphics/Gfx_RayTracing.cpp
+index 307f2a41f4cefa2951a1c5e8739c14fee87cc9ef..d47ceb1f4724ad2a9f0e857ef1f827293aa77a58 100644
+--- a/SamTSE/Sources/Engine/Graphics/Gfx_RayTracing.cpp
++++ b/SamTSE/Sources/Engine/Graphics/Gfx_RayTracing.cpp
+@@ -49,6 +49,8 @@ void RT_Particle_RenderSquare(const FLOAT3D &vPos, FLOAT fSize, ANGLE aRotation,
+ void RT_Particle_RenderLine(const FLOAT3D &vPos0, const FLOAT3D &vPos1, FLOAT fWidth, COLOR col) {}
+ void RT_Particle_RenderQuad3D(const FLOAT3D &vPos0, const FLOAT3D &vPos1, const FLOAT3D &vPos2, const FLOAT3D &vPos3, COLOR col) {}
+ void RT_Particle_Flush() {}
++void RT_Particle_Sort(BOOL b3D) {}
++void RT_Particle_DeclareShellSymbols() {}
+ #else // SE1_RAYTRACING
+ 
+ #include <Engine/Graphics/Vulkan/SvkMain.h>
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp b/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp
+index e698f6c2cc0c2e468f3b50b314d9c07baad4cd90..f662df655456cd4abeffaf9291a8ee4a0855deda 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp
+@@ -169,6 +169,15 @@ static void RT_AddEntitiesInSector(CBrushSector *pbscSectorInside, CEntity **pen
+       {
+         if (!RT_TestModel(pen, pScene))
+         {
++          // SSTRE (POC-84): the raster renderer draws the particles of every entity in a rendered sector,
++          // whatever the size of its model (rocket trails, fire and smoke emitters with small models)
++          extern INDEX srt_bParticleRasterParity;
++          if (srt_bParticleRasterParity && !(pen->en_ulFlags & ENF_INRENDERING))
++          {
++            pen->en_ulFlags |= ENF_INRENDERING;
++            RT_AddParticlesForEntity(pen, pScene);
++            RT_saAddedModels.Push() = pen;
++          }
+           continue;
+         }
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTParticles.cpp b/SamTSE/Sources/Engine/Raytracing/RTParticles.cpp
+index af0dbc978dfb5724fe661623d1ad9965e75228ff..216422f88beac639eb16bdef35dca271a212dd3e 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTParticles.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTParticles.cpp
+@@ -25,6 +25,11 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include <Engine/World/World.h>
+ 
+ #include <Engine/Templates/DynamicContainer.cpp>
++#include <Engine/Base/Shell.h>
++#include <Engine/Base/Timer.h>
++#include <Engine/Graphics/GfxLibrary.h>
++
++#include <algorithm>
+ 
+ 
+ extern INDEX gfx_bRenderParticles;
+@@ -66,6 +71,82 @@ static CAnyProjection3D RT_pEmptyProjection = {};
+ static SSRT::Scene *RT_sCurrentScene;
+ 
+ 
++// SSTRE (POC-84, EXP-022): particle correctness switches for the RT particle pass.
++// 0 restores the Serious-Engine-RT behaviour of each item.
++// line quads: unit width perpendicular to the line and the eye vector (was: not normalised, camera forward)
++INDEX srt_bParticleLineFix = 1;
++// ray-traced (alpha-tested) particle colour: GFXColor byte order; PBT_TRANSPARENT drawn as alpha-tested
++INDEX srt_bParticleColorFix = 1;
++// Particle_Sort() is honoured in RT (back-to-front inside one flush, like the raster path)
++INDEX srt_bParticleSort = 1;
++// particles of an entity are kept when its model is culled by srt_fCullingMinAngularSize,
++// and hidden entities (ENF_HIDDEN) emit no particles (both as in the raster renderer)
++INDEX srt_bParticleRasterParity = 1;
++// first-person chainsaw particles (TSE): drawn by CPlayer::RenderParticles in the RT particle pass
++INDEX srt_bParticlesFirstPerson = 1;
++// print particle upload statistics every N frames (0 = off)
++INDEX srt_iParticleStats = 0;
++
++static struct
++{
++  INDEX iLastFrame = -1;
++  INDEX ctFrames = 0;
++  INDEX ctEntities = 0;
++  INDEX ctFlushesRaster = 0;
++  INDEX ctFlushesTraced = 0;
++  INDEX ctQuadsRaster = 0;
++  INDEX ctQuadsTraced = 0;
++  INDEX ctMaxQuadsFrame = 0;
++  INDEX ctQuadsFrame = 0;
++  double dCpuSeconds = 0.0;
++} RT_stats;
++
++void RT_Particle_DeclareShellSymbols()
++{
++  _pShell->DeclareSymbol("user INDEX srt_bParticleLineFix;", &srt_bParticleLineFix);
++  _pShell->DeclareSymbol("user INDEX srt_bParticleColorFix;", &srt_bParticleColorFix);
++  _pShell->DeclareSymbol("user INDEX srt_bParticleSort;", &srt_bParticleSort);
++  _pShell->DeclareSymbol("user INDEX srt_bParticleRasterParity;", &srt_bParticleRasterParity);
++  _pShell->DeclareSymbol("user INDEX srt_bParticlesFirstPerson;", &srt_bParticlesFirstPerson);
++  _pShell->DeclareSymbol("user INDEX srt_iParticleStats;", &srt_iParticleStats);
++}
++
++static void RT_Particle_StatsFrame()
++{
++  if (srt_iParticleStats <= 0)
++  {
++    return;
++  }
++
++  const INDEX iFrame = _pGfx->gl_iFrameNumber;
++  if (iFrame == RT_stats.iLastFrame)
++  {
++    return;
++  }
++
++  RT_stats.iLastFrame = iFrame;
++  RT_stats.ctMaxQuadsFrame = Max(RT_stats.ctMaxQuadsFrame, RT_stats.ctQuadsFrame);
++  RT_stats.ctQuadsFrame = 0;
++  RT_stats.ctFrames++;
++
++  if (RT_stats.ctFrames >= srt_iParticleStats)
++  {
++    const double n = (double)RT_stats.ctFrames;
++    const double quadBytes = 4.0 * sizeof(RgRasterizedGeometryVertexStruct) + 6.0 * sizeof(INDEX);
++    CPrintF("SSTRE_PARTICLES frames=%d entities/f=%.1f rasterFlushes/f=%.1f tracedFlushes/f=%.1f "
++            "rasterQuads/f=%.1f tracedQuads/f=%.1f maxQuads=%d uploadKB/f=%.1f cpu_ms/f=%.3f\n",
++            RT_stats.ctFrames, RT_stats.ctEntities / n, RT_stats.ctFlushesRaster / n, RT_stats.ctFlushesTraced / n,
++            RT_stats.ctQuadsRaster / n, RT_stats.ctQuadsTraced / n, RT_stats.ctMaxQuadsFrame,
++            (RT_stats.ctQuadsRaster + RT_stats.ctQuadsTraced) * quadBytes / n / 1024.0,
++            RT_stats.dCpuSeconds * 1000.0 / n);
++
++    const INDEX iKeep = RT_stats.iLastFrame;
++    RT_stats = {};
++    RT_stats.iLastFrame = iKeep;
++  }
++}
++
++
+ void RT_AddParticlesForEntity(CEntity *pTargetEntity, SSRT::Scene *pScene)
+ {
+   CEntity *pViewerEntity = pScene->GetViewerEntity();
+@@ -75,6 +156,15 @@ void RT_AddParticlesForEntity(CEntity *pTargetEntity, SSRT::Scene *pScene)
+     return;
+   }
+ 
++  // SSTRE: the raster renderer adds no hidden entity (CRenderer::AddModelEntity), so it draws no particles of it
++  if (srt_bParticleRasterParity && (pTargetEntity->en_ulFlags & ENF_HIDDEN))
++  {
++    return;
++  }
++
++  RT_Particle_StatsFrame();
++  const CTimerValue tvStart = srt_iParticleStats > 0 ? _pTimer->GetHighPrecisionTimer() : CTimerValue((__int64)0);
++
+   ASSERT(!RT_pEmptyProjection.IsSimple() && !RT_pEmptyProjection.IsIsometric() && 
+          !RT_pEmptyProjection.IsParallel() && !RT_pEmptyProjection.IsPerspective());
+ 
+@@ -88,7 +178,25 @@ void RT_AddParticlesForEntity(CEntity *pTargetEntity, SSRT::Scene *pScene)
+ 
+   RT_sCurrentScene = pScene;
+ 
+-  Particle_PrepareEntity(4.0f, 0, 0, pViewerEntity);
++  // SSTRE: the raster renderer passes the entity's mip factor (CRenderer::AddModelEntity:
++  // MipFactor of the view-space distance, then CEntity::AdjustMipFactor). Many particle effects use it
++  // for their level of detail or size (blood spray size, LOD fade-outs, Particles_Death visibility ...).
++  // Serious-Engine-RT used a constant 4.0 for every entity.
++  FLOAT fMipFactor = 4.0f;
++  if (srt_bParticleRasterParity)
++  {
++    CAnyProjection3D &apr = RT_bCurrentIsBackground ? pScene->GetSEProjectionBackground() : pScene->GetSEProjection();
++    if (apr.IsPerspective() || apr.IsIsometric() || apr.IsParallel() || apr.IsSimple())
++    {
++      FLOAT3D vHandle;
++      apr->PreClip(pTargetEntity->en_plPlacement.pl_PositionVector, vHandle);
++      const FLOAT fDistance = vHandle(3) + pTargetEntity->GetDepthSortOffset();
++      fMipFactor = apr->MipFactor(fDistance);
++      pTargetEntity->AdjustMipFactor(fMipFactor);
++    }
++  }
++
++  Particle_PrepareEntity(fMipFactor, 0, 0, pViewerEntity);
+   ASSERT(_Particle_penCurrentViewer == pViewerEntity);
+ 
+   // RT: this will call function in DrawPort_Particles.cpp
+@@ -104,6 +212,12 @@ void RT_AddParticlesForEntity(CEntity *pTargetEntity, SSRT::Scene *pScene)
+     RT_ulCurrentFlushIndex = RT_FLUSH_INDEX_BASE;
+     RT_bCurrentIsBackground = false;
+   }
++
++  if (srt_iParticleStats > 0)
++  {
++    RT_stats.ctEntities++;
++    RT_stats.dCpuSeconds += (_pTimer->GetHighPrecisionTimer() - tvStart).GetSeconds();
++  }
+ }
+ 
+ 
+@@ -335,12 +449,47 @@ void RT_Particle_RenderLine(const FLOAT3D &a, const FLOAT3D &b, FLOAT width, COL
+   COLOR col0, col1;
+   col0 = col1 = col;
+ 
+-  FLOAT3D lineDir = (b - a).Normalize();
+-  FLOAT3D viewDir = RT_GetViewDirection();
++  FLOAT3D cross;
++
++  if (srt_bParticleLineFix)
++  {
++    // SSTRE: like the raster path (DrawPort_Particles.cpp), the quad has the same width from every angle:
++    // offset perpendicular to the line and to the eye vector, normalised
++    FLOAT3D vLine = b - a;
++    const FLOAT fLineLength = vLine.Length();
++    if (fLineLength < 0.0001f)
++    {
++      return;
++    }
++    vLine /= fLineLength;
++
++    FLOAT3D vToEye = RT_sCurrentScene->GetCameraPosition() - (a + b) * 0.5f;
++    cross = vLine * vToEye;
++    FLOAT fCrossLength = cross.Length();
++
++    if (fCrossLength < 0.0001f)
++    {
++      // looking exactly along the line
++      cross = vLine * RT_GetViewDirection();
++      fCrossLength = cross.Length();
++
++      if (fCrossLength < 0.0001f)
++      {
++        return;
++      }
++    }
++
++    cross *= width / fCrossLength;
++  }
++  else
++  {
++    FLOAT3D lineDir = (b - a).Normalize();
++    FLOAT3D viewDir = RT_GetViewDirection();
+ 
+-  // perpendicular
+-  FLOAT3D cross = lineDir * viewDir;
+-  cross *= width;
++    // perpendicular
++    cross = lineDir * viewDir;
++    cross *= width;
++  }
+ 
+   // shift by width to opposite direction to make a quad
+   FLOAT3D a0 = a + cross;
+@@ -415,6 +564,58 @@ void RT_Particle_RenderQuad3D(const FLOAT3D &vPos0, const FLOAT3D &vPos1, const
+ }
+ 
+ 
++// sorts particles by distance (SSTRE: RT counterpart of Particle_Sort, farthest first)
++void RT_Particle_Sort(BOOL b3D)
++{
++  if (!srt_bParticleSort || RT_sCurrentScene == nullptr)
++  {
++    return;
++  }
++
++  const INDEX ctQuads = RT_Vertices.Count() / 4;
++  if (ctQuads <= 1)
++  {
++    return;
++  }
++
++  const FLOAT3D vCamPos = RT_sCurrentScene->GetCameraPosition();
++  const FLOAT3D vCamZ = RT_GetViewDirection();
++
++  struct QuadKey { FLOAT fDepth; INDEX iQuad; };
++  static CStaticStackArray<QuadKey> aKeys;
++  static CStaticStackArray<RgRasterizedGeometryVertexStruct> aSorted;
++  aKeys.PopAll();
++  aSorted.PopAll();
++
++  QuadKey *pKeys = aKeys.Push(ctQuads);
++  for (INDEX i = 0; i < ctQuads; i++)
++  {
++    // raster: Z of the first vertex (squares, lines) or the mean Z of the 4 vertices (3D quads);
++    // here the centre of the quad is used for both
++    const RgRasterizedGeometryVertexStruct *v = &RT_Vertices[i * 4];
++    FLOAT3D c(0, 0, 0);
++    for (INDEX k = 0; k < 4; k++)
++    {
++      c += FLOAT3D(v[k].position[0], v[k].position[1], v[k].position[2]);
++    }
++    c *= 0.25f;
++
++    // the camera looks along -z of its rotation, so this is the distance in front of it
++    pKeys[i].fDepth = -((c - vCamPos) % vCamZ);
++    pKeys[i].iQuad = i;
++  }
++
++  std::stable_sort(pKeys, pKeys + ctQuads, [](const QuadKey &l, const QuadKey &r) { return l.fDepth > r.fDepth; });
++
++  RgRasterizedGeometryVertexStruct *pDst = aSorted.Push(ctQuads * 4);
++  for (INDEX i = 0; i < ctQuads; i++)
++  {
++    memcpy(&pDst[i * 4], &RT_Vertices[pKeys[i].iQuad * 4], 4 * sizeof(RgRasterizedGeometryVertexStruct));
++  }
++  memcpy(&RT_Vertices[0], pDst, ctQuads * 4 * sizeof(RgRasterizedGeometryVertexStruct));
++}
++
++
+ void RT_Particle_Flush()
+ {
+   if (RT_sCurrentScene != nullptr && RT_Vertices.Count() > 0)
+@@ -426,9 +627,21 @@ void RT_Particle_Flush()
+ 
+     bool isSky = RT_bCurrentIsBackground;
+ 
+-    bool isRasterized = 
+-      isSky ||
+-      !RT_sCurrentScene->GetCustomInfo()->IsAlphaTestForcedForParticles(RT_ptd);
++    // SSTRE: PBT_TRANSPARENT is an alpha-tested, depth-writing blend in the raster path;
++    // the rasterized RT path has no alpha test (it got blend ZERO/ONE = invisible), so trace it
++    const bool isAlphaTested =
++      RT_sCurrentScene->GetCustomInfo()->IsAlphaTestForcedForParticles(RT_ptd) ||
++      (srt_bParticleColorFix && RT_bAlphaTest);
++
++    bool isRasterized = isSky || !isAlphaTested;
++
++    if (srt_iParticleStats > 0)
++    {
++      const INDEX ctQuads = RT_Vertices.Count() / 4;
++      RT_stats.ctQuadsFrame += ctQuads;
++      if (isRasterized) { RT_stats.ctFlushesRaster++; RT_stats.ctQuadsRaster += ctQuads; }
++      else              { RT_stats.ctFlushesTraced++; RT_stats.ctQuadsTraced += ctQuads; }
++    }
+ 
+     if (isRasterized)
+     {
+@@ -488,7 +701,19 @@ void RT_Particle_Flush()
+       info.textureFrames[0] = RT_iFrame;
+ 
+       UBYTE r, g, b, a;
+-      ColorToRGBA(pSrc[0].packedColor, r, g, b, a);
++      if (srt_bParticleColorFix)
++      {
++        // SSTRE: packedColor is a GFXColor (bytes R,G,B,A in memory, i.e. 0xAABBGGRR), not a COLOR (0xRRGGBBAA)
++        const ULONG ul = pSrc[0].packedColor;
++        r = (UBYTE)(ul & 0xFF);
++        g = (UBYTE)((ul >> 8) & 0xFF);
++        b = (UBYTE)((ul >> 16) & 0xFF);
++        a = (UBYTE)((ul >> 24) & 0xFF);
++      }
++      else
++      {
++        ColorToRGBA(pSrc[0].packedColor, r, g, b, a);
++      }
+       info.color = { r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f };
+ 
+       info.isSky = false;
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTProcessing.h b/SamTSE/Sources/Engine/Raytracing/RTProcessing.h
+index 0b5a9e78adea9d4dbcadecbd046be272c104a8a7..ee09d385fb6a94566815007552a04bfbd33e2e01 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTProcessing.h
++++ b/SamTSE/Sources/Engine/Raytracing/RTProcessing.h
+@@ -53,6 +53,8 @@ void RT_Particle_RenderSquare(const FLOAT3D &vPos, FLOAT fSize, ANGLE aRotation,
+ void RT_Particle_RenderLine(const FLOAT3D &vPos0, const FLOAT3D &vPos1, FLOAT fWidth, COLOR col);
+ void RT_Particle_RenderQuad3D(const FLOAT3D &vPos0, const FLOAT3D &vPos1, const FLOAT3D &vPos2, const FLOAT3D &vPos3, COLOR col);
+ void RT_Particle_Flush();
++void RT_Particle_Sort(BOOL b3D);
++void RT_Particle_DeclareShellSymbols();
+ 
+ void RT_SetCustomInfoForTextures(SSRT::CustomInfo *pCustomInfo);
+ unsigned RT_SetTextureAsCurrent(CTextureData *textureData, SSRT::TextureUploader *uploader);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index 05bd37456ed91fbb465918bd0b4d4353d1420957..673ccf30f7d6d6dc757b9a58c62b2e2e26cc2002 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -33,6 +33,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ 
+ extern SSRT::SSRTGlobals _srtGlobals = SSRT::SSRTGlobals();
+ 
++void RT_Particle_DeclareShellSymbols(); // RTParticles.cpp (SSTRE, POC-84)
++
+ 
+ void SSRT::SSRTMain::InitShellVariables()
+ {
+@@ -170,6 +172,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_bWeaponUseOriginalNormals;", &_srtGlobals.srt_bWeaponUseOriginalNormals);
+ 
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fParticlesAlphaMultiplier;", &_srtGlobals.srt_fParticlesAlphaMultiplier);
++  RT_Particle_DeclareShellSymbols(); // SSTRE (POC-84)
+ 
+   _pShell->DeclareSymbol("           user FLOAT srt_vAnimatedSunTargetEuler[3];", &_srtGlobals.srt_vAnimatedSunTargetEuler);
+   _pShell->DeclareSymbol("           user INDEX srt_bAnimatedSunRestart;", &_srtGlobals.srt_bAnimatedSunRestart);

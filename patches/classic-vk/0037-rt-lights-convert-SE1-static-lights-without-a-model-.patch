@@ -1,0 +1,1065 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 17:43:54 +0100
+Subject: [PATCH] rt(lights): convert SE1 static lights without a model
+ (srt_iLegacyLights)
+
+Serious-Engine-RT drops every static spherical light whose entity has no
+visible model unless a per-level cutscene_light whitelist names it. Light
+entities are editor models, so designer-placed lights (baked into the raster
+shadow maps) never reach RT and interiors without sun or fire models render
+black (TSE 1_2_Palenque start cave).
+
+srt_iLegacyLights (bit 0: shadow-casting point lights, bit 1: non-shadow
+ambient fill lights) converts the lights that are still unmatched after
+the fire-model matching, so no light is counted twice. Fill lights get a
+larger emitter radius (srt_fLegacyAmbientLightRadius*) to approximate the
+SE1 hot-spot plateau and soften shadows SE1 never cast. Default 0 (upstream
+behaviour). Debug: srt_iLightDebug (1 = only legacy lights, 2 = all but
+legacy), srt_bLightInventory (light/ambient inventory on world load, per-frame
+light counts). TFE and TSE trees identical.
+
+(from m01/light 47eeb4d2)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/CustomInfo.h |   4 +-
+ SamTFE/Sources/Engine/Raytracing/RTLights.cpp | 323 +++++++++++++++++-
+ .../Sources/Engine/Raytracing/RTProcessing.h  |   1 +
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     |  14 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  15 +
+ SamTFE/Sources/Engine/Raytracing/Scene.cpp    |   3 +
+ SamTSE/Sources/Engine/Raytracing/CustomInfo.h |   4 +-
+ SamTSE/Sources/Engine/Raytracing/RTLights.cpp | 323 +++++++++++++++++-
+ .../Sources/Engine/Raytracing/RTProcessing.h  |   1 +
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     |  14 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  15 +
+ SamTSE/Sources/Engine/Raytracing/Scene.cpp    |   3 +
+ 12 files changed, 684 insertions(+), 36 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/CustomInfo.h b/SamTFE/Sources/Engine/Raytracing/CustomInfo.h
+index 9db0253f968b0ad1b2fe6feb2527d5980ac5db5a..67379c3691ac9dcec0f537807ece6c03db921df5 100644
+--- a/SamTFE/Sources/Engine/Raytracing/CustomInfo.h
++++ b/SamTFE/Sources/Engine/Raytracing/CustomInfo.h
+@@ -114,9 +114,11 @@ public:
+   void OnSkyBrushAdd(const CBrushGeometry &brush);
+   void OnSphereLightAdd(const CSphereLight &sphLt);
+ 
+-private:
++  // SSTRE: public for the light inventory (RT_PrintLightInventory)
+   bool HasLightEntityVertices(CEntity *pen) const;
+ 
++private:
++
+   // SSTRE: per-world tuning table, loaded at runtime (CustomInfoTuning.cpp)
+   void LoadTuning();
+   void LoadTuningFile(const char *strFileName, const CTString &strWorldName);
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTLights.cpp b/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
+index 034dd5490d57ad25a867a6b1ddfb481dd73c52fe..9f0bf7c2484885596001f353b7c6994de00c9fad 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
+@@ -26,6 +26,11 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include <Engine/Light/LightSource.h>
+ #include <Engine/World/World.h>
+ #include <Engine/World/WorldRayCasting.h>
++#include <Engine/Brushes/Brush.h>
++#include <Engine/Templates/DynamicArray.cpp>
++#include <Engine/Templates/DynamicContainer.cpp>
++
++#include <vector>
+ 
+ #include <Engine/Base/ListIterator.inl>
+ 
+@@ -45,6 +50,44 @@ static CStaticStackArray<const CLightSource *> RT_IgnoredLights;
+ static CStaticStackArray<CEntity *> RT_PotentialLights;
+ 
+ 
++// SSTRE (M0.1 POC-76): per-frame counters, printed with srt_bLightInventory
++struct RT_LightCounters
++{
++  INDEX ctDirectional;
++  INDEX ctOriginal;
++  INDEX ctDynamic;
++  INDEX ctMuzzle;
++  INDEX ctPotential;
++  INDEX ctLegacyPoint;
++  INDEX ctLegacyAmbient;
++  INDEX ctIgnored;
++};
++static RT_LightCounters RT_Counters = {};
++
++
++// SSTRE: srt_iLightDebug: 1 = only legacy-converted lights, 2 = all lights except them
++static bool RT_LightDebugSkip(bool bLegacy)
++{
++  return (_srtGlobals.srt_iLightDebug == 1 && !bLegacy) ||
++         (_srtGlobals.srt_iLightDebug == 2 && bLegacy);
++}
++
++
++// SSTRE: a static SE1 light without LSF_CASTSHADOWS is a fill light ("Ambient" light type):
++// in raster it reaches every polygon in range, without shadows and (Light.es) without diffusion
++static bool RT_IsLegacyAmbientLight(const CLightSource *plsLight)
++{
++  return !(plsLight->ls_ulFlags & LSF_CASTSHADOWS);
++}
++
++
++static bool RT_IsLegacyConversionEnabled(const CLightSource *plsLight)
++{
++  const INDEX iBit = RT_IsLegacyAmbientLight(plsLight) ? 2 : 1;
++  return (_srtGlobals.srt_iLegacyLights & iBit) != 0;
++}
++
++
+ 
+ template<class Type>
+ inline Type SmoothStep(const Type edge0, const Type edge1, const Type x)
+@@ -427,6 +470,11 @@ static FLOAT3D RT_FixFlashlightThirdPerson(CEntity *pEn, const FLOAT3D &vCameraF
+ 
+ static void RT_AddSpotlight(CEntity *pEn, SSRT::Scene *pScene)
+ {
++  if (RT_LightDebugSkip(false))
++  {
++    return;
++  }
++
+   const FLOATmatrix3D &camRot = pScene->GetCameraRotation();
+   const auto camRight   = FLOAT3D(camRot(1, 1), camRot(2, 1), camRot(3, 1));
+   const auto camUp      = FLOAT3D(camRot(1, 2), camRot(2, 2), camRot(3, 2));
+@@ -781,10 +829,11 @@ static void RT_AddLight(const CLightSource *plsLight, SSRT::Scene *pScene)
+   // directional light
+   if (plsLight->ls_ulFlags & LSF_DIRECTIONAL)
+   {
+-    if (pScene->GetCustomInfo()->IsDirectionalLightIgnored(plsLight))
++    if (pScene->GetCustomInfo()->IsDirectionalLightIgnored(plsLight) || RT_LightDebugSkip(false))
+     {
+       return;
+     }
++    RT_Counters.ctDirectional++;
+ 
+     SSRT::CDirectionalLight light = {};
+     light.entityID = entityID;
+@@ -810,11 +859,18 @@ static void RT_AddLight(const CLightSource *plsLight, SSRT::Scene *pScene)
+       // to match light sources from fire textures;
+       // it is done because a good way for determination of
+       // "real" light sources (like torches, rockets) still wasn't found
++      // SSTRE: with srt_iLegacyLights, the lights that are not matched to a fire model
++      // are converted later, in RT_AddPotentialLightSources (no double counting)
+       RT_IgnoredLights.Push() = plsLight;
+ 
+       return;
+     }
+ 
++    if (RT_LightDebugSkip(false))
++    {
++      return;
++    }
++
+     bool isMuzzleFlash = false;
+     FLOAT3D position;
+ 
+@@ -843,6 +899,10 @@ static void RT_AddLight(const CLightSource *plsLight, SSRT::Scene *pScene)
+       isDynamic ? _srtGlobals.srt_fDynamicLightSphIntensity :
+       _srtGlobals.srt_fOriginalLightSphIntensity;
+ 
++    if (isMuzzleFlash) RT_Counters.ctMuzzle++;
++    else if (isDynamic) RT_Counters.ctDynamic++;
++    else RT_Counters.ctOriginal++;
++
+     RT_AddModifiedSphereLightToScene(plsLight,
+                                      entityID,
+                                      position, RT_GetSphericalLightColor(plsLight) * intensity,
+@@ -853,8 +913,11 @@ static void RT_AddLight(const CLightSource *plsLight, SSRT::Scene *pScene)
+ }
+ 
+ 
+-static void RT_TryAddPotentialLight(CEntity *pEn, SSRT::Scene *pScene)
++// returns the index in RT_IgnoredLights of the light that was matched to this model, or -1
++static INDEX RT_TryAddPotentialLight(CEntity *pEn, SSRT::Scene *pScene)
+ {
++  const bool bDebugSkip = RT_LightDebugSkip(false);
++
+   FLOAT3D originalPos = pEn->GetLerpedPlacement().pl_PositionVector;
+ 
+   INDEX closestLtIndex = -1;
+@@ -885,14 +948,18 @@ static void RT_TryAddPotentialLight(CEntity *pEn, SSRT::Scene *pScene)
+     // if there is no nearest light, then just use any params
+     float hotspotDistance = 1.0f;
+ 
+-    RT_AddModifiedSphereLightToScene(nullptr,
+-                                     pEn->en_ulID,
+-                                     originalPos, color * _srtGlobals.srt_fPotentialLightSphIntensity,
+-                                     hotspotDistance, falloffDistance,
+-                                     false, true, false,
+-                                     pScene);
++    if (!bDebugSkip)
++    {
++      RT_Counters.ctPotential++;
++      RT_AddModifiedSphereLightToScene(nullptr,
++                                       pEn->en_ulID,
++                                       originalPos, color * _srtGlobals.srt_fPotentialLightSphIntensity,
++                                       hotspotDistance, falloffDistance,
++                                       false, true, false,
++                                       pScene);
++    }
+ 
+-    return;
++    return -1;
+   }
+ 
+ 
+@@ -920,14 +987,90 @@ static void RT_TryAddPotentialLight(CEntity *pEn, SSRT::Scene *pScene)
+ 
+     bool isDynamic = plsLight->ls_ulFlags & LSF_DYNAMIC;
+ 
+-    RT_AddModifiedSphereLightToScene(nullptr,
+-                                     pEn->en_ulID,
+-                                     closestPos, RT_GetSphericalLightColor(plsLight) * _srtGlobals.srt_fPotentialLightSphIntensity,
+-                                     plsLight->ls_rHotSpot,
+-                                     plsLight->ls_rFallOff,
+-                                     isDynamic, true, false,
+-                                     pScene);
++    if (!bDebugSkip)
++    {
++      RT_Counters.ctPotential++;
++      RT_AddModifiedSphereLightToScene(nullptr,
++                                       pEn->en_ulID,
++                                       closestPos, RT_GetSphericalLightColor(plsLight) * _srtGlobals.srt_fPotentialLightSphIntensity,
++                                       plsLight->ls_rHotSpot,
++                                       plsLight->ls_rFallOff,
++                                       isDynamic, true, false,
++                                       pScene);
++    }
++  }
++
++  return closestLtIndex;
++}
++
++
++// SSTRE (M0.1 POC-76): convert a legacy static light that has no visible model.
++// Point lights use the same conversion as Serious-Engine-RT's original (whitelisted) lights.
++// Fill lights get a larger emitter sphere: RTGL1's attenuation ((f - d) / (f - r))^2 is 1 inside
++// the sphere radius, which approximates SE1's hot-spot plateau, and a larger emitter softens
++// the shadows that RTGL1 always casts (SE1 fill lights cast none).
++static void RT_AddLegacyLight(const CLightSource *plsLight, SSRT::Scene *pScene)
++{
++  CEntity *pEn = plsLight->ls_penEntity;
++  const bool bAmbient = RT_IsLegacyAmbientLight(plsLight);
++
++  if (RT_LightDebugSkip(true))
++  {
++    return;
+   }
++
++  SSRT::CSphereLight light = {};
++  light.plsLight = plsLight;
++  light.entityID = pEn->en_ulID;
++  light.absPosition = pEn->GetLerpedPlacement().pl_PositionVector;
++
++  const float h = plsLight->ls_rHotSpot;
++  const float f = (h + plsLight->ls_rFallOff) * _srtGlobals.srt_fOriginalLightSphFalloffMultiplier;
++
++  if (bAmbient)
++  {
++    light.color = RT_GetSphericalLightColor(plsLight) * _srtGlobals.srt_fLegacyAmbientLightIntensity;
++    light.radius = Clamp(h * _srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier,
++                         _srtGlobals.srt_fOriginalLightSphRadiusMin,
++                         Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMax, _srtGlobals.srt_fOriginalLightSphRadiusMin));
++    RT_Counters.ctLegacyAmbient++;
++  }
++  else
++  {
++    light.color = RT_GetSphericalLightColor(plsLight) * _srtGlobals.srt_fLegacyPointLightIntensity;
++    light.radius = Max(_srtGlobals.srt_fOriginalLightSphRadiusMin, h * _srtGlobals.srt_fOriginalLightSphRadiusMultiplier);
++    RT_Counters.ctLegacyPoint++;
++  }
++
++  light.falloffDistance = f;
++
++  pScene->AddLight(light);
++}
++
++
++static void RT_PrintLightCounters(SSRT::Scene *pScene)
++{
++  static const SSRT::Scene *pLastScene = nullptr;
++  static INDEX iFrame = 0;
++
++  if (pLastScene != pScene)
++  {
++    pLastScene = pScene;
++    iFrame = 0;
++  }
++  iFrame++;
++
++  if (!_srtGlobals.srt_bLightInventory || !(iFrame == 300 || iFrame % 1800 == 0))
++  {
++    return;
++  }
++
++  const RT_LightCounters &c = RT_Counters;
++  CPrintF("SSTRE RT lights (frame %d): dir %d, original %d, dynamic %d, muzzle %d, potential %d, "
++          "legacy point %d, legacy fill %d, still ignored %d (srt_iLegacyLights=%d, srt_iLightDebug=%d)\n",
++          iFrame, c.ctDirectional, c.ctOriginal, c.ctDynamic, c.ctMuzzle, c.ctPotential,
++          c.ctLegacyPoint, c.ctLegacyAmbient, c.ctIgnored,
++          _srtGlobals.srt_iLegacyLights, _srtGlobals.srt_iLightDebug);
+ }
+ 
+ 
+@@ -955,11 +1098,157 @@ void RT_ProcessModelLights(CEntity *penModel, SSRT::Scene *pScene)
+ 
+ void RT_AddPotentialLightSources(SSRT::Scene *pScene)
+ {
++  // SSTRE: ignored lights that were matched to a fire model are already represented
++  static std::vector<bool> aMatched;
++  aMatched.assign(RT_IgnoredLights.Count(), false);
++
+   for (INDEX i = 0; i < RT_PotentialLights.Count(); i++)
+   {
+-    RT_TryAddPotentialLight(RT_PotentialLights[i], pScene);
++    INDEX iMatched = RT_TryAddPotentialLight(RT_PotentialLights[i], pScene);
++
++    if (iMatched >= 0 && iMatched < (INDEX)aMatched.size())
++    {
++      aMatched[iMatched] = true;
++    }
++  }
++
++  // SSTRE (M0.1 POC-76): convert the remaining legacy static lights, if enabled
++  for (INDEX i = 0; i < RT_IgnoredLights.Count(); i++)
++  {
++    if (aMatched[i])
++    {
++      continue;
++    }
++
++    const CLightSource *plsLight = RT_IgnoredLights[i];
++
++    if (RT_IsLegacyConversionEnabled(plsLight))
++    {
++      RT_AddLegacyLight(plsLight, pScene);
++    }
++    else
++    {
++      RT_Counters.ctIgnored++;
++    }
+   }
+ 
++  RT_PrintLightCounters(pScene);
++  RT_Counters = {};
++
+   RT_IgnoredLights.PopAll();
+   RT_PotentialLights.PopAll();
+ }
++
++
++// SSTRE (M0.1 POC-75): inventory of what lights the world in raster, printed on world load
++// with srt_bLightInventory = 1. Only counts and ranges; no positions or asset names.
++void RT_PrintLightInventory(SSRT::Scene *pScene)
++{
++  if (!_srtGlobals.srt_bLightInventory || pScene == nullptr || pScene->GetWorld() == nullptr)
++  {
++    return;
++  }
++
++  CWorld *pWorld = pScene->GetWorld();
++
++  INDEX ctDir = 0, ctDirAmbient = 0, ctDynamic = 0, ctDark = 0, ctFlareOnly = 0;
++  INDEX ctStaticModel = 0, ctStaticWhitelisted = 0, ctStaticPoint = 0, ctStaticFill = 0;
++  INDEX ctNoDiffusion = 0, ctMasked = 0, ctAnimated = 0, ctSubAmbient = 0;
++  double fSumFallOffPoint = 0, fSumFallOffFill = 0;
++
++  FOREACHINDYNAMICCONTAINER(pWorld->wo_cenEntities, CEntity, iten)
++  {
++    CLightSource *pls = iten->GetLightSource();
++    if (pls == nullptr || pls->ls_penEntity == nullptr)
++    {
++      continue;
++    }
++
++    const ULONG f = pls->ls_ulFlags;
++
++    if (f & LSF_DIRECTIONAL)
++    {
++      ctDir++;
++      if ((pls->ls_colAmbient & 0xFFFFFF00) != 0) ctDirAmbient++;
++      continue;
++    }
++    if (f & LSF_DARKLIGHT)      { ctDark++; continue; }
++    if (f & LSF_LENSFLAREONLY)  { ctFlareOnly++; continue; }
++    if (f & LSF_DYNAMIC)        { ctDynamic++; continue; }
++
++    if (!(f & LSF_DIFFUSION))             ctNoDiffusion++;
++    if (pls->ls_ubPolygonalMask != 0)     ctMasked++;
++    if (pls->ls_paoLightAnimation != NULL) ctAnimated++;
++    if (f & LSF_SUBSTRACTSECTORAMBIENT)   ctSubAmbient++;
++
++    if (!pScene->GetCustomInfo()->IsSphericalLightIgnored(pls, _srtGlobals.srt_fPotentialLightSphDistanceThreshold))
++    {
++      if (pScene->GetCustomInfo()->HasLightEntityVertices(pls->ls_penEntity)) ctStaticModel++;
++      else ctStaticWhitelisted++;
++    }
++    else if (RT_IsLegacyAmbientLight(pls))
++    {
++      ctStaticFill++;
++      fSumFallOffFill += pls->ls_rFallOff;
++    }
++    else
++    {
++      ctStaticPoint++;
++      fSumFallOffPoint += pls->ls_rFallOff;
++    }
++  }
++
++  INDEX ctSectors = 0, ctSectorsAmbient = 0, ctPolys = 0, ctPolysDirAmbient = 0;
++  double fSumAmbient = 0;
++  INDEX iMaxAmbient = 0;
++
++  FOREACHINDYNAMICCONTAINER(pWorld->wo_cenEntities, CEntity, iten)
++  {
++    if (iten->en_RenderType != CEntity::RT_BRUSH || iten->en_pbrBrush == nullptr)
++    {
++      continue;
++    }
++
++    CBrushMip *pbm = iten->en_pbrBrush->GetFirstMip();
++    if (pbm == nullptr)
++    {
++      continue;
++    }
++
++    FOREACHINDYNAMICARRAY(pbm->bm_abscSectors, CBrushSector, itbsc)
++    {
++      ctSectors++;
++
++      UBYTE r, g, b;
++      ColorToRGB(itbsc->bsc_colAmbient, r, g, b);
++      const INDEX iAmb = ((INDEX)r + g + b) / 3;
++
++      if (iAmb > 0)
++      {
++        ctSectorsAmbient++;
++        fSumAmbient += iAmb;
++        iMaxAmbient = Max(iMaxAmbient, iAmb);
++      }
++
++      FOREACHINSTATICARRAY(itbsc->bsc_abpoPolygons, CBrushPolygon, itbpo)
++      {
++        ctPolys++;
++        if (itbpo->bpo_ulFlags & BPOF_HASDIRECTIONALAMBIENT) ctPolysDirAmbient++;
++      }
++    }
++  }
++
++  CPrintF("SSTRE RT light inventory for %s:\n", (const char *)pScene->GetWorldName());
++  CPrintF("  directional %d (with ambient colour %d), dynamic %d, dark %d, lens-flare-only %d\n",
++          ctDir, ctDirAmbient, ctDynamic, ctDark, ctFlareOnly);
++  CPrintF("  static spherical: kept by Serious-Engine-RT %d (own model %d, parent model or cutscene_light %d); "
++          "dropped point %d (mean fall-off %.1f m), dropped fill %d (mean fall-off %.1f m)\n",
++          ctStaticModel + ctStaticWhitelisted, ctStaticModel, ctStaticWhitelisted,
++          ctStaticPoint, ctStaticPoint ? fSumFallOffPoint / ctStaticPoint : 0.0,
++          ctStaticFill, ctStaticFill ? fSumFallOffFill / ctStaticFill : 0.0);
++  CPrintF("  static flags: no diffusion %d, polygonal mask %d, animated %d, subtract sector ambient %d\n",
++          ctNoDiffusion, ctMasked, ctAnimated, ctSubAmbient);
++  CPrintF("  sectors %d, with ambient colour %d (mean %.1f/255, max %d/255); polygons %d, with directional ambient %d\n",
++          ctSectors, ctSectorsAmbient, ctSectorsAmbient ? fSumAmbient / ctSectorsAmbient : 0.0, iMaxAmbient,
++          ctPolys, ctPolysDirAmbient);
++}
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTProcessing.h b/SamTFE/Sources/Engine/Raytracing/RTProcessing.h
+index ca69f60161dd09b0183b13f8eae88bc39ce8f2ef..f5ae981309eaa97872c5bd847f002820d9b2ff33 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTProcessing.h
++++ b/SamTFE/Sources/Engine/Raytracing/RTProcessing.h
+@@ -40,6 +40,7 @@ void RT_AddModelEntitiesAroundViewer(SSRT::Scene *pScene);
+ 
+ void RT_ProcessModelLights(CEntity *penModel, SSRT::Scene *pScene);
+ void RT_AddPotentialLightSources(SSRT::Scene *pScene);
++void RT_PrintLightInventory(SSRT::Scene *pScene);
+ 
+ 
+ // Process particles to be added to the scene.
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index 5df73921297dbd69283775f82fc2fbdff63e3258..0e6bd23b84d60110e1e2118c0d8e1451105e00da 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -107,6 +107,14 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fOriginalLightSphRadiusMultiplier;", &_srtGlobals.srt_fOriginalLightSphRadiusMultiplier);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fOriginalLightSphFalloffMultiplier;", &_srtGlobals.srt_fOriginalLightSphFalloffMultiplier);
+ 
++  _pShell->DeclareSymbol("persistent user INDEX srt_iLegacyLights;", &_srtGlobals.srt_iLegacyLights);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyPointLightIntensity;", &_srtGlobals.srt_fLegacyPointLightIntensity);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightIntensity;", &_srtGlobals.srt_fLegacyAmbientLightIntensity);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightRadiusMultiplier;", &_srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightRadiusMax;", &_srtGlobals.srt_fLegacyAmbientLightRadiusMax);
++  _pShell->DeclareSymbol("user INDEX srt_iLightDebug;", &_srtGlobals.srt_iLightDebug);
++  _pShell->DeclareSymbol("user INDEX srt_bLightInventory;", &_srtGlobals.srt_bLightInventory);
++
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fDynamicLightSphIntensity;", &_srtGlobals.srt_fDynamicLightSphIntensity);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fDynamicLightSphRadius;", &_srtGlobals.srt_fDynamicLightSphRadius);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fDynamicLightSphFalloffMultiplier;", &_srtGlobals.srt_fDynamicLightSphFalloffMultiplier);
+@@ -233,6 +241,12 @@ void SSRT::SSRTMain::NormalizeShellVariables()
+   _srtGlobals.srt_fMuzzleLightOffset = Max(_srtGlobals.srt_fMuzzleLightOffset, 0.0f);
+ 
+   _srtGlobals.srt_bLightSphIgnoreEditorModels = !!_srtGlobals.srt_bLightSphIgnoreEditorModels;
++  _srtGlobals.srt_iLegacyLights = Clamp(_srtGlobals.srt_iLegacyLights, (INDEX)0, (INDEX)3);
++  _srtGlobals.srt_fLegacyPointLightIntensity = Max(_srtGlobals.srt_fLegacyPointLightIntensity, 0.0f);
++  _srtGlobals.srt_fLegacyAmbientLightIntensity = Max(_srtGlobals.srt_fLegacyAmbientLightIntensity, 0.0f);
++  _srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier = Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier, 0.0f);
++  _srtGlobals.srt_fLegacyAmbientLightRadiusMax = Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMax, 0.0f);
++  _srtGlobals.srt_iLightDebug = Clamp(_srtGlobals.srt_iLightDebug, (INDEX)0, (INDEX)2);
+   _srtGlobals.srt_bWeaponUseOriginalNormals = !!_srtGlobals.srt_bWeaponUseOriginalNormals;
+ 
+   _srtGlobals.srt_fParticlesAlphaMultiplier = Max(_srtGlobals.srt_fParticlesAlphaMultiplier, 0.0f);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index d406f8458e365d0920e39b0e182c9245aab91dfe..939beac84c5d14257e454891a50d458090a2f917 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -76,6 +76,21 @@ struct SSRTGlobals
+   FLOAT srt_fOriginalLightSphRadiusMultiplier = 0.05f;
+   FLOAT srt_fOriginalLightSphFalloffMultiplier = 1.0f;
+ 
++  // SSTRE (M0.1 POC-76): legacy SE1 static lights that have no visible model.
++  // Serious-Engine-RT drops them (CustomInfo::IsSphericalLightIgnored) unless a per-level
++  // whitelist (cutscene_light) names them; raster bakes them into the brush shadow maps.
++  // bit 0: shadow-casting point lights (Light type "Point" / "Strong point")
++  // bit 1: fill lights without LSF_CASTSHADOWS (Light type "Ambient" / "Strong ambient")
++  INDEX srt_iLegacyLights = 0;
++  FLOAT srt_fLegacyPointLightIntensity = 1.0f;
++  FLOAT srt_fLegacyAmbientLightIntensity = 1.0f;
++  FLOAT srt_fLegacyAmbientLightRadiusMultiplier = 0.25f;
++  FLOAT srt_fLegacyAmbientLightRadiusMax = 1.0f;
++  // debug: 0 off, 1 upload only the legacy-converted lights, 2 all lights except them
++  INDEX srt_iLightDebug = 0;
++  // debug: print a light/ambient inventory of the world on load and per-frame light counts
++  INDEX srt_bLightInventory = 0;
++
+   FLOAT srt_fDynamicLightSphIntensity = 1.0f;
+   FLOAT srt_fDynamicLightSphRadius = 0.25f;
+   FLOAT srt_fDynamicLightSphFalloffMultiplier = 5.0f;
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.cpp b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+index 8fd0af47983ccd95e8d1bb7545f9db5330b5a2bf..70fc875946bd2767115ea20fff65643b5e41eeb7 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+@@ -54,6 +54,9 @@ SSRT::Scene::Scene(RgInstance _instance, CWorld *_pWorld, TextureUploader *_pTex
+ 
+   // upload static geometry (brushes)
+   ProcessBrushes();
++
++  // SSTRE: srt_bLightInventory diagnostics (M0.1 POC-75)
++  RT_PrintLightInventory(this);
+ }
+ 
+ SSRT::Scene::~Scene()
+diff --git a/SamTSE/Sources/Engine/Raytracing/CustomInfo.h b/SamTSE/Sources/Engine/Raytracing/CustomInfo.h
+index 9db0253f968b0ad1b2fe6feb2527d5980ac5db5a..67379c3691ac9dcec0f537807ece6c03db921df5 100644
+--- a/SamTSE/Sources/Engine/Raytracing/CustomInfo.h
++++ b/SamTSE/Sources/Engine/Raytracing/CustomInfo.h
+@@ -114,9 +114,11 @@ public:
+   void OnSkyBrushAdd(const CBrushGeometry &brush);
+   void OnSphereLightAdd(const CSphereLight &sphLt);
+ 
+-private:
++  // SSTRE: public for the light inventory (RT_PrintLightInventory)
+   bool HasLightEntityVertices(CEntity *pen) const;
+ 
++private:
++
+   // SSTRE: per-world tuning table, loaded at runtime (CustomInfoTuning.cpp)
+   void LoadTuning();
+   void LoadTuningFile(const char *strFileName, const CTString &strWorldName);
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTLights.cpp b/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
+index 034dd5490d57ad25a867a6b1ddfb481dd73c52fe..9f0bf7c2484885596001f353b7c6994de00c9fad 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
+@@ -26,6 +26,11 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include <Engine/Light/LightSource.h>
+ #include <Engine/World/World.h>
+ #include <Engine/World/WorldRayCasting.h>
++#include <Engine/Brushes/Brush.h>
++#include <Engine/Templates/DynamicArray.cpp>
++#include <Engine/Templates/DynamicContainer.cpp>
++
++#include <vector>
+ 
+ #include <Engine/Base/ListIterator.inl>
+ 
+@@ -45,6 +50,44 @@ static CStaticStackArray<const CLightSource *> RT_IgnoredLights;
+ static CStaticStackArray<CEntity *> RT_PotentialLights;
+ 
+ 
++// SSTRE (M0.1 POC-76): per-frame counters, printed with srt_bLightInventory
++struct RT_LightCounters
++{
++  INDEX ctDirectional;
++  INDEX ctOriginal;
++  INDEX ctDynamic;
++  INDEX ctMuzzle;
++  INDEX ctPotential;
++  INDEX ctLegacyPoint;
++  INDEX ctLegacyAmbient;
++  INDEX ctIgnored;
++};
++static RT_LightCounters RT_Counters = {};
++
++
++// SSTRE: srt_iLightDebug: 1 = only legacy-converted lights, 2 = all lights except them
++static bool RT_LightDebugSkip(bool bLegacy)
++{
++  return (_srtGlobals.srt_iLightDebug == 1 && !bLegacy) ||
++         (_srtGlobals.srt_iLightDebug == 2 && bLegacy);
++}
++
++
++// SSTRE: a static SE1 light without LSF_CASTSHADOWS is a fill light ("Ambient" light type):
++// in raster it reaches every polygon in range, without shadows and (Light.es) without diffusion
++static bool RT_IsLegacyAmbientLight(const CLightSource *plsLight)
++{
++  return !(plsLight->ls_ulFlags & LSF_CASTSHADOWS);
++}
++
++
++static bool RT_IsLegacyConversionEnabled(const CLightSource *plsLight)
++{
++  const INDEX iBit = RT_IsLegacyAmbientLight(plsLight) ? 2 : 1;
++  return (_srtGlobals.srt_iLegacyLights & iBit) != 0;
++}
++
++
+ 
+ template<class Type>
+ inline Type SmoothStep(const Type edge0, const Type edge1, const Type x)
+@@ -427,6 +470,11 @@ static FLOAT3D RT_FixFlashlightThirdPerson(CEntity *pEn, const FLOAT3D &vCameraF
+ 
+ static void RT_AddSpotlight(CEntity *pEn, SSRT::Scene *pScene)
+ {
++  if (RT_LightDebugSkip(false))
++  {
++    return;
++  }
++
+   const FLOATmatrix3D &camRot = pScene->GetCameraRotation();
+   const auto camRight   = FLOAT3D(camRot(1, 1), camRot(2, 1), camRot(3, 1));
+   const auto camUp      = FLOAT3D(camRot(1, 2), camRot(2, 2), camRot(3, 2));
+@@ -781,10 +829,11 @@ static void RT_AddLight(const CLightSource *plsLight, SSRT::Scene *pScene)
+   // directional light
+   if (plsLight->ls_ulFlags & LSF_DIRECTIONAL)
+   {
+-    if (pScene->GetCustomInfo()->IsDirectionalLightIgnored(plsLight))
++    if (pScene->GetCustomInfo()->IsDirectionalLightIgnored(plsLight) || RT_LightDebugSkip(false))
+     {
+       return;
+     }
++    RT_Counters.ctDirectional++;
+ 
+     SSRT::CDirectionalLight light = {};
+     light.entityID = entityID;
+@@ -810,11 +859,18 @@ static void RT_AddLight(const CLightSource *plsLight, SSRT::Scene *pScene)
+       // to match light sources from fire textures;
+       // it is done because a good way for determination of
+       // "real" light sources (like torches, rockets) still wasn't found
++      // SSTRE: with srt_iLegacyLights, the lights that are not matched to a fire model
++      // are converted later, in RT_AddPotentialLightSources (no double counting)
+       RT_IgnoredLights.Push() = plsLight;
+ 
+       return;
+     }
+ 
++    if (RT_LightDebugSkip(false))
++    {
++      return;
++    }
++
+     bool isMuzzleFlash = false;
+     FLOAT3D position;
+ 
+@@ -843,6 +899,10 @@ static void RT_AddLight(const CLightSource *plsLight, SSRT::Scene *pScene)
+       isDynamic ? _srtGlobals.srt_fDynamicLightSphIntensity :
+       _srtGlobals.srt_fOriginalLightSphIntensity;
+ 
++    if (isMuzzleFlash) RT_Counters.ctMuzzle++;
++    else if (isDynamic) RT_Counters.ctDynamic++;
++    else RT_Counters.ctOriginal++;
++
+     RT_AddModifiedSphereLightToScene(plsLight,
+                                      entityID,
+                                      position, RT_GetSphericalLightColor(plsLight) * intensity,
+@@ -853,8 +913,11 @@ static void RT_AddLight(const CLightSource *plsLight, SSRT::Scene *pScene)
+ }
+ 
+ 
+-static void RT_TryAddPotentialLight(CEntity *pEn, SSRT::Scene *pScene)
++// returns the index in RT_IgnoredLights of the light that was matched to this model, or -1
++static INDEX RT_TryAddPotentialLight(CEntity *pEn, SSRT::Scene *pScene)
+ {
++  const bool bDebugSkip = RT_LightDebugSkip(false);
++
+   FLOAT3D originalPos = pEn->GetLerpedPlacement().pl_PositionVector;
+ 
+   INDEX closestLtIndex = -1;
+@@ -885,14 +948,18 @@ static void RT_TryAddPotentialLight(CEntity *pEn, SSRT::Scene *pScene)
+     // if there is no nearest light, then just use any params
+     float hotspotDistance = 1.0f;
+ 
+-    RT_AddModifiedSphereLightToScene(nullptr,
+-                                     pEn->en_ulID,
+-                                     originalPos, color * _srtGlobals.srt_fPotentialLightSphIntensity,
+-                                     hotspotDistance, falloffDistance,
+-                                     false, true, false,
+-                                     pScene);
++    if (!bDebugSkip)
++    {
++      RT_Counters.ctPotential++;
++      RT_AddModifiedSphereLightToScene(nullptr,
++                                       pEn->en_ulID,
++                                       originalPos, color * _srtGlobals.srt_fPotentialLightSphIntensity,
++                                       hotspotDistance, falloffDistance,
++                                       false, true, false,
++                                       pScene);
++    }
+ 
+-    return;
++    return -1;
+   }
+ 
+ 
+@@ -920,14 +987,90 @@ static void RT_TryAddPotentialLight(CEntity *pEn, SSRT::Scene *pScene)
+ 
+     bool isDynamic = plsLight->ls_ulFlags & LSF_DYNAMIC;
+ 
+-    RT_AddModifiedSphereLightToScene(nullptr,
+-                                     pEn->en_ulID,
+-                                     closestPos, RT_GetSphericalLightColor(plsLight) * _srtGlobals.srt_fPotentialLightSphIntensity,
+-                                     plsLight->ls_rHotSpot,
+-                                     plsLight->ls_rFallOff,
+-                                     isDynamic, true, false,
+-                                     pScene);
++    if (!bDebugSkip)
++    {
++      RT_Counters.ctPotential++;
++      RT_AddModifiedSphereLightToScene(nullptr,
++                                       pEn->en_ulID,
++                                       closestPos, RT_GetSphericalLightColor(plsLight) * _srtGlobals.srt_fPotentialLightSphIntensity,
++                                       plsLight->ls_rHotSpot,
++                                       plsLight->ls_rFallOff,
++                                       isDynamic, true, false,
++                                       pScene);
++    }
++  }
++
++  return closestLtIndex;
++}
++
++
++// SSTRE (M0.1 POC-76): convert a legacy static light that has no visible model.
++// Point lights use the same conversion as Serious-Engine-RT's original (whitelisted) lights.
++// Fill lights get a larger emitter sphere: RTGL1's attenuation ((f - d) / (f - r))^2 is 1 inside
++// the sphere radius, which approximates SE1's hot-spot plateau, and a larger emitter softens
++// the shadows that RTGL1 always casts (SE1 fill lights cast none).
++static void RT_AddLegacyLight(const CLightSource *plsLight, SSRT::Scene *pScene)
++{
++  CEntity *pEn = plsLight->ls_penEntity;
++  const bool bAmbient = RT_IsLegacyAmbientLight(plsLight);
++
++  if (RT_LightDebugSkip(true))
++  {
++    return;
+   }
++
++  SSRT::CSphereLight light = {};
++  light.plsLight = plsLight;
++  light.entityID = pEn->en_ulID;
++  light.absPosition = pEn->GetLerpedPlacement().pl_PositionVector;
++
++  const float h = plsLight->ls_rHotSpot;
++  const float f = (h + plsLight->ls_rFallOff) * _srtGlobals.srt_fOriginalLightSphFalloffMultiplier;
++
++  if (bAmbient)
++  {
++    light.color = RT_GetSphericalLightColor(plsLight) * _srtGlobals.srt_fLegacyAmbientLightIntensity;
++    light.radius = Clamp(h * _srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier,
++                         _srtGlobals.srt_fOriginalLightSphRadiusMin,
++                         Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMax, _srtGlobals.srt_fOriginalLightSphRadiusMin));
++    RT_Counters.ctLegacyAmbient++;
++  }
++  else
++  {
++    light.color = RT_GetSphericalLightColor(plsLight) * _srtGlobals.srt_fLegacyPointLightIntensity;
++    light.radius = Max(_srtGlobals.srt_fOriginalLightSphRadiusMin, h * _srtGlobals.srt_fOriginalLightSphRadiusMultiplier);
++    RT_Counters.ctLegacyPoint++;
++  }
++
++  light.falloffDistance = f;
++
++  pScene->AddLight(light);
++}
++
++
++static void RT_PrintLightCounters(SSRT::Scene *pScene)
++{
++  static const SSRT::Scene *pLastScene = nullptr;
++  static INDEX iFrame = 0;
++
++  if (pLastScene != pScene)
++  {
++    pLastScene = pScene;
++    iFrame = 0;
++  }
++  iFrame++;
++
++  if (!_srtGlobals.srt_bLightInventory || !(iFrame == 300 || iFrame % 1800 == 0))
++  {
++    return;
++  }
++
++  const RT_LightCounters &c = RT_Counters;
++  CPrintF("SSTRE RT lights (frame %d): dir %d, original %d, dynamic %d, muzzle %d, potential %d, "
++          "legacy point %d, legacy fill %d, still ignored %d (srt_iLegacyLights=%d, srt_iLightDebug=%d)\n",
++          iFrame, c.ctDirectional, c.ctOriginal, c.ctDynamic, c.ctMuzzle, c.ctPotential,
++          c.ctLegacyPoint, c.ctLegacyAmbient, c.ctIgnored,
++          _srtGlobals.srt_iLegacyLights, _srtGlobals.srt_iLightDebug);
+ }
+ 
+ 
+@@ -955,11 +1098,157 @@ void RT_ProcessModelLights(CEntity *penModel, SSRT::Scene *pScene)
+ 
+ void RT_AddPotentialLightSources(SSRT::Scene *pScene)
+ {
++  // SSTRE: ignored lights that were matched to a fire model are already represented
++  static std::vector<bool> aMatched;
++  aMatched.assign(RT_IgnoredLights.Count(), false);
++
+   for (INDEX i = 0; i < RT_PotentialLights.Count(); i++)
+   {
+-    RT_TryAddPotentialLight(RT_PotentialLights[i], pScene);
++    INDEX iMatched = RT_TryAddPotentialLight(RT_PotentialLights[i], pScene);
++
++    if (iMatched >= 0 && iMatched < (INDEX)aMatched.size())
++    {
++      aMatched[iMatched] = true;
++    }
++  }
++
++  // SSTRE (M0.1 POC-76): convert the remaining legacy static lights, if enabled
++  for (INDEX i = 0; i < RT_IgnoredLights.Count(); i++)
++  {
++    if (aMatched[i])
++    {
++      continue;
++    }
++
++    const CLightSource *plsLight = RT_IgnoredLights[i];
++
++    if (RT_IsLegacyConversionEnabled(plsLight))
++    {
++      RT_AddLegacyLight(plsLight, pScene);
++    }
++    else
++    {
++      RT_Counters.ctIgnored++;
++    }
+   }
+ 
++  RT_PrintLightCounters(pScene);
++  RT_Counters = {};
++
+   RT_IgnoredLights.PopAll();
+   RT_PotentialLights.PopAll();
+ }
++
++
++// SSTRE (M0.1 POC-75): inventory of what lights the world in raster, printed on world load
++// with srt_bLightInventory = 1. Only counts and ranges; no positions or asset names.
++void RT_PrintLightInventory(SSRT::Scene *pScene)
++{
++  if (!_srtGlobals.srt_bLightInventory || pScene == nullptr || pScene->GetWorld() == nullptr)
++  {
++    return;
++  }
++
++  CWorld *pWorld = pScene->GetWorld();
++
++  INDEX ctDir = 0, ctDirAmbient = 0, ctDynamic = 0, ctDark = 0, ctFlareOnly = 0;
++  INDEX ctStaticModel = 0, ctStaticWhitelisted = 0, ctStaticPoint = 0, ctStaticFill = 0;
++  INDEX ctNoDiffusion = 0, ctMasked = 0, ctAnimated = 0, ctSubAmbient = 0;
++  double fSumFallOffPoint = 0, fSumFallOffFill = 0;
++
++  FOREACHINDYNAMICCONTAINER(pWorld->wo_cenEntities, CEntity, iten)
++  {
++    CLightSource *pls = iten->GetLightSource();
++    if (pls == nullptr || pls->ls_penEntity == nullptr)
++    {
++      continue;
++    }
++
++    const ULONG f = pls->ls_ulFlags;
++
++    if (f & LSF_DIRECTIONAL)
++    {
++      ctDir++;
++      if ((pls->ls_colAmbient & 0xFFFFFF00) != 0) ctDirAmbient++;
++      continue;
++    }
++    if (f & LSF_DARKLIGHT)      { ctDark++; continue; }
++    if (f & LSF_LENSFLAREONLY)  { ctFlareOnly++; continue; }
++    if (f & LSF_DYNAMIC)        { ctDynamic++; continue; }
++
++    if (!(f & LSF_DIFFUSION))             ctNoDiffusion++;
++    if (pls->ls_ubPolygonalMask != 0)     ctMasked++;
++    if (pls->ls_paoLightAnimation != NULL) ctAnimated++;
++    if (f & LSF_SUBSTRACTSECTORAMBIENT)   ctSubAmbient++;
++
++    if (!pScene->GetCustomInfo()->IsSphericalLightIgnored(pls, _srtGlobals.srt_fPotentialLightSphDistanceThreshold))
++    {
++      if (pScene->GetCustomInfo()->HasLightEntityVertices(pls->ls_penEntity)) ctStaticModel++;
++      else ctStaticWhitelisted++;
++    }
++    else if (RT_IsLegacyAmbientLight(pls))
++    {
++      ctStaticFill++;
++      fSumFallOffFill += pls->ls_rFallOff;
++    }
++    else
++    {
++      ctStaticPoint++;
++      fSumFallOffPoint += pls->ls_rFallOff;
++    }
++  }
++
++  INDEX ctSectors = 0, ctSectorsAmbient = 0, ctPolys = 0, ctPolysDirAmbient = 0;
++  double fSumAmbient = 0;
++  INDEX iMaxAmbient = 0;
++
++  FOREACHINDYNAMICCONTAINER(pWorld->wo_cenEntities, CEntity, iten)
++  {
++    if (iten->en_RenderType != CEntity::RT_BRUSH || iten->en_pbrBrush == nullptr)
++    {
++      continue;
++    }
++
++    CBrushMip *pbm = iten->en_pbrBrush->GetFirstMip();
++    if (pbm == nullptr)
++    {
++      continue;
++    }
++
++    FOREACHINDYNAMICARRAY(pbm->bm_abscSectors, CBrushSector, itbsc)
++    {
++      ctSectors++;
++
++      UBYTE r, g, b;
++      ColorToRGB(itbsc->bsc_colAmbient, r, g, b);
++      const INDEX iAmb = ((INDEX)r + g + b) / 3;
++
++      if (iAmb > 0)
++      {
++        ctSectorsAmbient++;
++        fSumAmbient += iAmb;
++        iMaxAmbient = Max(iMaxAmbient, iAmb);
++      }
++
++      FOREACHINSTATICARRAY(itbsc->bsc_abpoPolygons, CBrushPolygon, itbpo)
++      {
++        ctPolys++;
++        if (itbpo->bpo_ulFlags & BPOF_HASDIRECTIONALAMBIENT) ctPolysDirAmbient++;
++      }
++    }
++  }
++
++  CPrintF("SSTRE RT light inventory for %s:\n", (const char *)pScene->GetWorldName());
++  CPrintF("  directional %d (with ambient colour %d), dynamic %d, dark %d, lens-flare-only %d\n",
++          ctDir, ctDirAmbient, ctDynamic, ctDark, ctFlareOnly);
++  CPrintF("  static spherical: kept by Serious-Engine-RT %d (own model %d, parent model or cutscene_light %d); "
++          "dropped point %d (mean fall-off %.1f m), dropped fill %d (mean fall-off %.1f m)\n",
++          ctStaticModel + ctStaticWhitelisted, ctStaticModel, ctStaticWhitelisted,
++          ctStaticPoint, ctStaticPoint ? fSumFallOffPoint / ctStaticPoint : 0.0,
++          ctStaticFill, ctStaticFill ? fSumFallOffFill / ctStaticFill : 0.0);
++  CPrintF("  static flags: no diffusion %d, polygonal mask %d, animated %d, subtract sector ambient %d\n",
++          ctNoDiffusion, ctMasked, ctAnimated, ctSubAmbient);
++  CPrintF("  sectors %d, with ambient colour %d (mean %.1f/255, max %d/255); polygons %d, with directional ambient %d\n",
++          ctSectors, ctSectorsAmbient, ctSectorsAmbient ? fSumAmbient / ctSectorsAmbient : 0.0, iMaxAmbient,
++          ctPolys, ctPolysDirAmbient);
++}
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTProcessing.h b/SamTSE/Sources/Engine/Raytracing/RTProcessing.h
+index ca69f60161dd09b0183b13f8eae88bc39ce8f2ef..f5ae981309eaa97872c5bd847f002820d9b2ff33 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTProcessing.h
++++ b/SamTSE/Sources/Engine/Raytracing/RTProcessing.h
+@@ -40,6 +40,7 @@ void RT_AddModelEntitiesAroundViewer(SSRT::Scene *pScene);
+ 
+ void RT_ProcessModelLights(CEntity *penModel, SSRT::Scene *pScene);
+ void RT_AddPotentialLightSources(SSRT::Scene *pScene);
++void RT_PrintLightInventory(SSRT::Scene *pScene);
+ 
+ 
+ // Process particles to be added to the scene.
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index 5df73921297dbd69283775f82fc2fbdff63e3258..0e6bd23b84d60110e1e2118c0d8e1451105e00da 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -107,6 +107,14 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fOriginalLightSphRadiusMultiplier;", &_srtGlobals.srt_fOriginalLightSphRadiusMultiplier);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fOriginalLightSphFalloffMultiplier;", &_srtGlobals.srt_fOriginalLightSphFalloffMultiplier);
+ 
++  _pShell->DeclareSymbol("persistent user INDEX srt_iLegacyLights;", &_srtGlobals.srt_iLegacyLights);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyPointLightIntensity;", &_srtGlobals.srt_fLegacyPointLightIntensity);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightIntensity;", &_srtGlobals.srt_fLegacyAmbientLightIntensity);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightRadiusMultiplier;", &_srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightRadiusMax;", &_srtGlobals.srt_fLegacyAmbientLightRadiusMax);
++  _pShell->DeclareSymbol("user INDEX srt_iLightDebug;", &_srtGlobals.srt_iLightDebug);
++  _pShell->DeclareSymbol("user INDEX srt_bLightInventory;", &_srtGlobals.srt_bLightInventory);
++
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fDynamicLightSphIntensity;", &_srtGlobals.srt_fDynamicLightSphIntensity);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fDynamicLightSphRadius;", &_srtGlobals.srt_fDynamicLightSphRadius);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fDynamicLightSphFalloffMultiplier;", &_srtGlobals.srt_fDynamicLightSphFalloffMultiplier);
+@@ -233,6 +241,12 @@ void SSRT::SSRTMain::NormalizeShellVariables()
+   _srtGlobals.srt_fMuzzleLightOffset = Max(_srtGlobals.srt_fMuzzleLightOffset, 0.0f);
+ 
+   _srtGlobals.srt_bLightSphIgnoreEditorModels = !!_srtGlobals.srt_bLightSphIgnoreEditorModels;
++  _srtGlobals.srt_iLegacyLights = Clamp(_srtGlobals.srt_iLegacyLights, (INDEX)0, (INDEX)3);
++  _srtGlobals.srt_fLegacyPointLightIntensity = Max(_srtGlobals.srt_fLegacyPointLightIntensity, 0.0f);
++  _srtGlobals.srt_fLegacyAmbientLightIntensity = Max(_srtGlobals.srt_fLegacyAmbientLightIntensity, 0.0f);
++  _srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier = Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier, 0.0f);
++  _srtGlobals.srt_fLegacyAmbientLightRadiusMax = Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMax, 0.0f);
++  _srtGlobals.srt_iLightDebug = Clamp(_srtGlobals.srt_iLightDebug, (INDEX)0, (INDEX)2);
+   _srtGlobals.srt_bWeaponUseOriginalNormals = !!_srtGlobals.srt_bWeaponUseOriginalNormals;
+ 
+   _srtGlobals.srt_fParticlesAlphaMultiplier = Max(_srtGlobals.srt_fParticlesAlphaMultiplier, 0.0f);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index d406f8458e365d0920e39b0e182c9245aab91dfe..939beac84c5d14257e454891a50d458090a2f917 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -76,6 +76,21 @@ struct SSRTGlobals
+   FLOAT srt_fOriginalLightSphRadiusMultiplier = 0.05f;
+   FLOAT srt_fOriginalLightSphFalloffMultiplier = 1.0f;
+ 
++  // SSTRE (M0.1 POC-76): legacy SE1 static lights that have no visible model.
++  // Serious-Engine-RT drops them (CustomInfo::IsSphericalLightIgnored) unless a per-level
++  // whitelist (cutscene_light) names them; raster bakes them into the brush shadow maps.
++  // bit 0: shadow-casting point lights (Light type "Point" / "Strong point")
++  // bit 1: fill lights without LSF_CASTSHADOWS (Light type "Ambient" / "Strong ambient")
++  INDEX srt_iLegacyLights = 0;
++  FLOAT srt_fLegacyPointLightIntensity = 1.0f;
++  FLOAT srt_fLegacyAmbientLightIntensity = 1.0f;
++  FLOAT srt_fLegacyAmbientLightRadiusMultiplier = 0.25f;
++  FLOAT srt_fLegacyAmbientLightRadiusMax = 1.0f;
++  // debug: 0 off, 1 upload only the legacy-converted lights, 2 all lights except them
++  INDEX srt_iLightDebug = 0;
++  // debug: print a light/ambient inventory of the world on load and per-frame light counts
++  INDEX srt_bLightInventory = 0;
++
+   FLOAT srt_fDynamicLightSphIntensity = 1.0f;
+   FLOAT srt_fDynamicLightSphRadius = 0.25f;
+   FLOAT srt_fDynamicLightSphFalloffMultiplier = 5.0f;
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.cpp b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+index 8fd0af47983ccd95e8d1bb7545f9db5330b5a2bf..70fc875946bd2767115ea20fff65643b5e41eeb7 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+@@ -54,6 +54,9 @@ SSRT::Scene::Scene(RgInstance _instance, CWorld *_pWorld, TextureUploader *_pTex
+ 
+   // upload static geometry (brushes)
+   ProcessBrushes();
++
++  // SSTRE: srt_bLightInventory diagnostics (M0.1 POC-75)
++  RT_PrintLightInventory(this);
+ }
+ 
+ SSRT::Scene::~Scene()

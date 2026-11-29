@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 21:37:43 +0100
+Subject: [PATCH] CmRasterGamma.comp: copyright notice of the contributor
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Source/Shaders/CmRasterGamma.comp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Source/Shaders/CmRasterGamma.comp b/Source/Shaders/CmRasterGamma.comp
+index d2f66c8cd1293cdb787e42bf13bfd408deb4bbe4..ad3778309758950b637096078e33d54203ef860e 100644
+--- a/Source/Shaders/CmRasterGamma.comp
++++ b/Source/Shaders/CmRasterGamma.comp
+@@ -1,4 +1,4 @@
+-// Copyright (c) 2026 SSTRE contributors
++// Copyright (c) 2026 Handelsonderneming S.D. Broekhoven, trading as ITEagle Europe
+ //
+ // Permission is hereby granted, free of charge, to any person obtaining a copy
+ // of this software and associated documentation files (the "Software"), to deal

@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 21:15:57 +0100
+Subject: [PATCH] fix(rt,viewmodel): orient generated weapon normals with the
+ authored normals (tfe,tse)
+
+Under RT, first-person weapons do not upload their vertex normals
+(srt_bWeaponUseOriginalNormals = 0) and RTGL1 generates face normals from
+the triangle winding. The back side of model surfaces is never uploaded
+under RT (no back-side pass), so faces whose winding points away from the
+side they are seen from get a normal facing away and render black. Seen
+on the TSE chainsaw bar (black in RT, textured in raster and in RT with
+the authored normals).
+
+The first-person CPU path now generates the same flat normals itself and
+flips each face normal to the side of its authored vertex normals.
+Cvar srt_bWeaponNormalsOriented (default 1; 0 = RTGL1 generation as before).
+
+(from m01/wpn 552b2b6d)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/RTModels.cpp | 34 +++++++++++++++----
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     |  2 ++
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  2 ++
+ SamTSE/Sources/Engine/Raytracing/RTModels.cpp | 34 +++++++++++++++----
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     |  2 ++
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  2 ++
+ 6 files changed, 64 insertions(+), 12 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+index 6f2b88b947733144e34928d9b8539d3f7882e0f6..9897b5f78c2dd8b653955dd42e22792ff82a12d4 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -207,6 +207,7 @@ struct RT_ViewmodelState
+   FLOAT         lateralScale;
+   FLOAT         depthScale;
+   FLOAT         nearClip;
++  bool          orientNormals;  // flip generated face normals towards the authored normals
+   FLOAT3D       camPos;
+   FLOATmatrix3D camRot;   // columns are camera axes in world space
+ };
+@@ -259,8 +260,9 @@ static INDEX RT_ViewmodelEdgeVertex(INDEX a, INDEX b, FLOAT fClip, bool hasUV)
+   return (INDEX)RT_avViewmodelPos.size() - 1;
+ }
+ 
+-// returns false if nothing of the part is left
+-static bool RT_ApplyViewmodelProjection(SSRT::CModelGeometry &g)
++// returns false if nothing of the part is left;
++// pAuthored: the model's own vertex normals (also when RTGL1 would generate normals)
++static bool RT_ApplyViewmodelProjection(SSRT::CModelGeometry &g, const GFXNormal *pAuthored)
+ {
+   const RT_ViewmodelState &s = RT_Viewmodel;
+   const INDEX ctVtx = g.vertexCount;
+@@ -304,7 +306,17 @@ static bool RT_ApplyViewmodelProjection(SSRT::CModelGeometry &g)
+         const FLOAT3D p0(g.vertices[i0].x, g.vertices[i0].y, g.vertices[i0].z);
+         const FLOAT3D p1(g.vertices[i1].x, g.vertices[i1].y, g.vertices[i1].z);
+         const FLOAT3D p2(g.vertices[i2].x, g.vertices[i2].y, g.vertices[i2].z);
+-        const FLOAT3D n = RT_SafeNormalize(RT_MulMV(g.absRotation, ((p1 - p0) * (p2 - p0)) * fSign));
++        FLOAT3D nLocal = ((p1 - p0) * (p2 - p0)) * fSign;
++        // only the front side of a model surface is uploaded (no back-side pass under RT), so a
++        // face whose winding points away from its authored normals is shaded from behind (black)
++        if (s.orientNormals && pAuthored != nullptr)
++        {
++          const FLOAT3D a(pAuthored[i0].nx + pAuthored[i1].nx + pAuthored[i2].nx,
++                          pAuthored[i0].ny + pAuthored[i1].ny + pAuthored[i2].ny,
++                          pAuthored[i0].nz + pAuthored[i1].nz + pAuthored[i2].nz);
++          if (nLocal % a < 0.0f) { nLocal = -nLocal; }
++        }
++        const FLOAT3D n = RT_SafeNormalize(RT_MulMV(g.absRotation, nLocal));
+         RT_avViewmodelNor[i0] = n; RT_avViewmodelNor[i1] = n; RT_avViewmodelNor[i2] = n;
+       }
+     }
+@@ -519,6 +531,7 @@ static void FlushModelInfo(ULONG entityID,
+ 
+ 
+   modelInfo.invertedNormals = rm.rm_ulFlags & RMF_INVERTED;
++  const GFXNormal *pAuthoredNormals = modelInfo.normals;
+ 
+   if ((rm.rm_ulFlags & RMF_WEAPON) && !_srtGlobals.srt_bWeaponUseOriginalNormals)
+   {
+@@ -566,7 +579,7 @@ static void FlushModelInfo(ULONG entityID,
+   bool isRasterizedFirstPerson = modelInfo.visibilityType == RG_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON_VIEWER && modelInfo.isRasterized;
+ 
+   // SSTRE: emulate the weapon's own projection
+-  if (isFirstPersonWeapon && RT_Viewmodel.active && !RT_ApplyViewmodelProjection(modelInfo))
++  if (isFirstPersonWeapon && RT_Viewmodel.active && !RT_ApplyViewmodelProjection(modelInfo, pAuthoredNormals))
+   {
+     RT_ModelPartIndex++;
+     return;
+@@ -1356,6 +1369,12 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+ {
+   // SSTRE: viewmodel projection, see RT_ApplyViewmodelProjection
+   RT_Viewmodel.active = false;
++  RT_Viewmodel.lateralScale = 1.0f;
++  RT_Viewmodel.depthScale = 1.0f;
++  RT_Viewmodel.nearClip = 0.0f;
++  RT_Viewmodel.orientNormals = !!_srtGlobals.srt_bWeaponNormalsOriented;
++  RT_Viewmodel.camPos = scene->GetCameraPosition();
++  RT_Viewmodel.camRot = scene->GetCameraRotation();
+   const FLOAT fWorldFOV = scene->GetCurrentFOV();
+   if (_srtGlobals.srt_bViewmodelProjection && fovH > 0.5f && fovH < 179.0f && fWorldFOV > 0.5f && fWorldFOV < 179.0f)
+   {
+@@ -1364,8 +1383,11 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+     RT_Viewmodel.lateralScale = u;
+     RT_Viewmodel.depthScale = u / k;
+     RT_Viewmodel.nearClip = _srtGlobals.srt_bViewmodelNearClip ? Max(nearClip, 0.0f) : 0.0f;
+-    RT_Viewmodel.camPos = scene->GetCameraPosition();
+-    RT_Viewmodel.camRot = scene->GetCameraRotation();
++    RT_Viewmodel.active = true;
++  }
++  // normal orientation alone also runs the CPU path (identity mapping, no clip)
++  if (RT_Viewmodel.orientNormals)
++  {
+     RT_Viewmodel.active = true;
+   }
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index f77052b4745eb1afe93a854edebb23d20c774315..05bd37456ed91fbb465918bd0b4d4353d1420957 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -91,6 +91,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_bViewmodelProjection;", &_srtGlobals.srt_bViewmodelProjection);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bViewmodelNearClip;", &_srtGlobals.srt_bViewmodelNearClip);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fViewmodelDepthScale;", &_srtGlobals.srt_fViewmodelDepthScale);
++  _pShell->DeclareSymbol("persistent user INDEX srt_bWeaponNormalsOriented;", &_srtGlobals.srt_bWeaponNormalsOriented);
+ 
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fSunIntensity;", &_srtGlobals.srt_fSunIntensity);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fSunSaturation;", &_srtGlobals.srt_fSunSaturation);
+@@ -217,6 +218,7 @@ void SSRT::SSRTMain::NormalizeShellVariables()
+   _srtGlobals.srt_bViewmodelProjection = !!_srtGlobals.srt_bViewmodelProjection;
+   _srtGlobals.srt_bViewmodelNearClip = !!_srtGlobals.srt_bViewmodelNearClip;
+   _srtGlobals.srt_fViewmodelDepthScale = Clamp(_srtGlobals.srt_fViewmodelDepthScale, 0.05f, 1.0f);
++  _srtGlobals.srt_bWeaponNormalsOriented = !!_srtGlobals.srt_bWeaponNormalsOriented;
+ 
+   _srtGlobals.srt_fSunIntensity = Max(_srtGlobals.srt_fSunIntensity, 0.0f);
+   _srtGlobals.srt_fSunSaturation = Max(_srtGlobals.srt_fSunSaturation, 0.0f);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index ed973a0fcad3bc69b56f21ad7fdad01c147ea898..df2d1e8ae58d4d6687cd305a9931fae15088e6bf 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -41,6 +41,8 @@ struct SSRTGlobals
+   INDEX srt_bViewmodelProjection = 1;
+   INDEX srt_bViewmodelNearClip = 1;
+   FLOAT srt_fViewmodelDepthScale = 1.0f;
++  // SSTRE: generated (flat) weapon normals face the side the authored normals face
++  INDEX srt_bWeaponNormalsOriented = 1;
+   INDEX srt_bShowGradients = 0;
+   INDEX srt_bShowMotionVectors = 0;
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+index 6f2b88b947733144e34928d9b8539d3f7882e0f6..9897b5f78c2dd8b653955dd42e22792ff82a12d4 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -207,6 +207,7 @@ struct RT_ViewmodelState
+   FLOAT         lateralScale;
+   FLOAT         depthScale;
+   FLOAT         nearClip;
++  bool          orientNormals;  // flip generated face normals towards the authored normals
+   FLOAT3D       camPos;
+   FLOATmatrix3D camRot;   // columns are camera axes in world space
+ };
+@@ -259,8 +260,9 @@ static INDEX RT_ViewmodelEdgeVertex(INDEX a, INDEX b, FLOAT fClip, bool hasUV)
+   return (INDEX)RT_avViewmodelPos.size() - 1;
+ }
+ 
+-// returns false if nothing of the part is left
+-static bool RT_ApplyViewmodelProjection(SSRT::CModelGeometry &g)
++// returns false if nothing of the part is left;
++// pAuthored: the model's own vertex normals (also when RTGL1 would generate normals)
++static bool RT_ApplyViewmodelProjection(SSRT::CModelGeometry &g, const GFXNormal *pAuthored)
+ {
+   const RT_ViewmodelState &s = RT_Viewmodel;
+   const INDEX ctVtx = g.vertexCount;
+@@ -304,7 +306,17 @@ static bool RT_ApplyViewmodelProjection(SSRT::CModelGeometry &g)
+         const FLOAT3D p0(g.vertices[i0].x, g.vertices[i0].y, g.vertices[i0].z);
+         const FLOAT3D p1(g.vertices[i1].x, g.vertices[i1].y, g.vertices[i1].z);
+         const FLOAT3D p2(g.vertices[i2].x, g.vertices[i2].y, g.vertices[i2].z);
+-        const FLOAT3D n = RT_SafeNormalize(RT_MulMV(g.absRotation, ((p1 - p0) * (p2 - p0)) * fSign));
++        FLOAT3D nLocal = ((p1 - p0) * (p2 - p0)) * fSign;
++        // only the front side of a model surface is uploaded (no back-side pass under RT), so a
++        // face whose winding points away from its authored normals is shaded from behind (black)
++        if (s.orientNormals && pAuthored != nullptr)
++        {
++          const FLOAT3D a(pAuthored[i0].nx + pAuthored[i1].nx + pAuthored[i2].nx,
++                          pAuthored[i0].ny + pAuthored[i1].ny + pAuthored[i2].ny,
++                          pAuthored[i0].nz + pAuthored[i1].nz + pAuthored[i2].nz);
++          if (nLocal % a < 0.0f) { nLocal = -nLocal; }
++        }
++        const FLOAT3D n = RT_SafeNormalize(RT_MulMV(g.absRotation, nLocal));
+         RT_avViewmodelNor[i0] = n; RT_avViewmodelNor[i1] = n; RT_avViewmodelNor[i2] = n;
+       }
+     }
+@@ -519,6 +531,7 @@ static void FlushModelInfo(ULONG entityID,
+ 
+ 
+   modelInfo.invertedNormals = rm.rm_ulFlags & RMF_INVERTED;
++  const GFXNormal *pAuthoredNormals = modelInfo.normals;
+ 
+   if ((rm.rm_ulFlags & RMF_WEAPON) && !_srtGlobals.srt_bWeaponUseOriginalNormals)
+   {
+@@ -566,7 +579,7 @@ static void FlushModelInfo(ULONG entityID,
+   bool isRasterizedFirstPerson = modelInfo.visibilityType == RG_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON_VIEWER && modelInfo.isRasterized;
+ 
+   // SSTRE: emulate the weapon's own projection
+-  if (isFirstPersonWeapon && RT_Viewmodel.active && !RT_ApplyViewmodelProjection(modelInfo))
++  if (isFirstPersonWeapon && RT_Viewmodel.active && !RT_ApplyViewmodelProjection(modelInfo, pAuthoredNormals))
+   {
+     RT_ModelPartIndex++;
+     return;
+@@ -1356,6 +1369,12 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+ {
+   // SSTRE: viewmodel projection, see RT_ApplyViewmodelProjection
+   RT_Viewmodel.active = false;
++  RT_Viewmodel.lateralScale = 1.0f;
++  RT_Viewmodel.depthScale = 1.0f;
++  RT_Viewmodel.nearClip = 0.0f;
++  RT_Viewmodel.orientNormals = !!_srtGlobals.srt_bWeaponNormalsOriented;
++  RT_Viewmodel.camPos = scene->GetCameraPosition();
++  RT_Viewmodel.camRot = scene->GetCameraRotation();
+   const FLOAT fWorldFOV = scene->GetCurrentFOV();
+   if (_srtGlobals.srt_bViewmodelProjection && fovH > 0.5f && fovH < 179.0f && fWorldFOV > 0.5f && fWorldFOV < 179.0f)
+   {
+@@ -1364,8 +1383,11 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+     RT_Viewmodel.lateralScale = u;
+     RT_Viewmodel.depthScale = u / k;
+     RT_Viewmodel.nearClip = _srtGlobals.srt_bViewmodelNearClip ? Max(nearClip, 0.0f) : 0.0f;
+-    RT_Viewmodel.camPos = scene->GetCameraPosition();
+-    RT_Viewmodel.camRot = scene->GetCameraRotation();
++    RT_Viewmodel.active = true;
++  }
++  // normal orientation alone also runs the CPU path (identity mapping, no clip)
++  if (RT_Viewmodel.orientNormals)
++  {
+     RT_Viewmodel.active = true;
+   }
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index f77052b4745eb1afe93a854edebb23d20c774315..05bd37456ed91fbb465918bd0b4d4353d1420957 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -91,6 +91,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_bViewmodelProjection;", &_srtGlobals.srt_bViewmodelProjection);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bViewmodelNearClip;", &_srtGlobals.srt_bViewmodelNearClip);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fViewmodelDepthScale;", &_srtGlobals.srt_fViewmodelDepthScale);
++  _pShell->DeclareSymbol("persistent user INDEX srt_bWeaponNormalsOriented;", &_srtGlobals.srt_bWeaponNormalsOriented);
+ 
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fSunIntensity;", &_srtGlobals.srt_fSunIntensity);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fSunSaturation;", &_srtGlobals.srt_fSunSaturation);
+@@ -217,6 +218,7 @@ void SSRT::SSRTMain::NormalizeShellVariables()
+   _srtGlobals.srt_bViewmodelProjection = !!_srtGlobals.srt_bViewmodelProjection;
+   _srtGlobals.srt_bViewmodelNearClip = !!_srtGlobals.srt_bViewmodelNearClip;
+   _srtGlobals.srt_fViewmodelDepthScale = Clamp(_srtGlobals.srt_fViewmodelDepthScale, 0.05f, 1.0f);
++  _srtGlobals.srt_bWeaponNormalsOriented = !!_srtGlobals.srt_bWeaponNormalsOriented;
+ 
+   _srtGlobals.srt_fSunIntensity = Max(_srtGlobals.srt_fSunIntensity, 0.0f);
+   _srtGlobals.srt_fSunSaturation = Max(_srtGlobals.srt_fSunSaturation, 0.0f);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index ed973a0fcad3bc69b56f21ad7fdad01c147ea898..df2d1e8ae58d4d6687cd305a9931fae15088e6bf 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -41,6 +41,8 @@ struct SSRTGlobals
+   INDEX srt_bViewmodelProjection = 1;
+   INDEX srt_bViewmodelNearClip = 1;
+   FLOAT srt_fViewmodelDepthScale = 1.0f;
++  // SSTRE: generated (flat) weapon normals face the side the authored normals face
++  INDEX srt_bWeaponNormalsOriented = 1;
+   INDEX srt_bShowGradients = 0;
+   INDEX srt_bShowMotionVectors = 0;
+ 

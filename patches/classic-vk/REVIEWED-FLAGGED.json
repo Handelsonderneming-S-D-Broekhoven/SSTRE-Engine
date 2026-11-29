@@ -42,6 +42,16 @@
       "reviewer": "lead",
       "date": "2026-11-28",
       "rationale": "EXP-004 G4. Approved: the retail TSE 00-Default.ctl gets +6 lines (flashlight binding on L) with 5 context lines; the controls parser has no include mechanism."
+    },
+    {
+      "patch": "0043-fix-viewmodel-aspect-correct-first-person-weapon-FOV.patch",
+      "sha256": "fd0eeceb12dad14abbd3a172c128a90612737b719350bddd6b947e0b69f769c7",
+      "paths": [
+        "SamTFE/Sources/Entities/PlayerWeapons.es"
+      ],
+      "reviewer": "lead",
+      "date": "2026-11-28",
+      "rationale": "EXP-004 H6 (TFE Entities). Approved: two one-line FOV assignments replaced by a call to the SSTRE-authored GetViewmodelFOV() (engine), exported with 1 line of context; reproduces only a commented-out line and the replaced expression; functionally necessary for RDF-016 (aspect-correct weapon FOV)."
     }
   ]
 }

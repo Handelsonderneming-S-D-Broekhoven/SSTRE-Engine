@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 23:38:21 +0100
+Subject: [PATCH] rt(fog): diagnostics for srt_iLegacyFogMode (TFE+TSE)
+
+- srt_bLegacyFogLog (default 0): logs the camera sector fog/haze lookup
+  (sector, fog/haze type, parameters, camera height along the fog
+  direction) and the per-frame layer count, each only when it changes.
+- srt_fLegacyFogDebugScale (default 1): scales fog/haze distances by the
+  factor and density by its inverse, to check the RT fog path on short
+  views.
+
+(from m01/foga d46b5343)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Engine/Raytracing/RTModelCulling.cpp      | 36 +++++++++++++++++++
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     | 27 ++++++++++++++
+ .../Engine/Raytracing/RTModelCulling.cpp      | 36 +++++++++++++++++++
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     | 27 ++++++++++++++
+ 4 files changed, 126 insertions(+)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp b/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp
+index 1fe1e66d1cde0478e739d3c52df27cc43aceb620..2cbc8e458bbf6cb8d5752ae1bd9ea3da8175dba6 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTModelCulling.cpp
+@@ -343,6 +343,31 @@ static void RT_CheckViewerInHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+ // SSTRE: fog and haze of the sector the camera is in, as SE1 raster uses them
+ // (RenCache.cpp, CRenderer::SetupFogAndHaze): the first such sector wins.
+ // Independent of the per-world tuning haze flag, which controls the water medium only.
++extern INDEX srt_bLegacyFogLog;
++
++static void RT_LogViewerFogHaze(CBrushSector &bsc, const char *what)
++{
++  if (!srt_bLegacyFogLog)
++  {
++    return;
++  }
++  // dedupe: print only when the sector or the result changes
++  static const CBrushSector *s_pLast = nullptr;
++  static CTString s_strLast;
++  CTString str;
++  str.PrintF("SSTRE_FOG sector %d zoning=%d fogType=%d hazeType=%d: %s",
++             (INDEX)bsc.bsc_iInWorld,
++             (INDEX)!!(bsc.bsc_pbmBrushMip->bm_pbrBrush->br_penEntity->en_ulFlags & ENF_ZONING),
++             (INDEX)bsc.GetFogType(), (INDEX)bsc.GetHazeType(), what);
++  if (s_pLast == &bsc && s_strLast == str)
++  {
++    return;
++  }
++  s_pLast = &bsc;
++  s_strLast = str;
++  CPrintF("%s\n", (const char *)str);
++}
++
+ static void RT_CheckViewerFogHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+ {
+   if (pScene->GetViewerFog() != nullptr && pScene->GetViewerHaze() != nullptr)
+@@ -352,12 +377,14 @@ static void RT_CheckViewerFogHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+ 
+   if (!(bsc.bsc_pbmBrushMip->bm_pbrBrush->br_penEntity->en_ulFlags & ENF_ZONING))
+   {
++    RT_LogViewerFogHaze(bsc, "not zoning");
+     return;
+   }
+ 
+   const auto &vCameraPos = FLOATtoDOUBLE(pScene->GetCameraPosition());
+   if (bsc.bsc_bspBSPTree.TestSphere(vCameraPos, 0.01) < 0)
+   {
++    RT_LogViewerFogHaze(bsc, "camera outside");
+     return;
+   }
+ 
+@@ -369,6 +396,9 @@ static void RT_CheckViewerFogHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+     if (penBrush->GetFog(bsc.GetFogType(), fp))
+     {
+       pScene->SetViewerFog(fp);
++      CTString strF;
++      strF.PrintF("fog col=%08X at=%d dens=%g far=%g gt=%d grad=%g h1=%g h2=%g camH=%g dir=%g,%g,%g", (ULONG)fp.fp_colColor, (INDEX)fp.fp_atType, fp.fp_fDensity, fp.fp_fFar, (INDEX)fp.fp_fgtType, fp.fp_fGraduation, fp.fp_fH1, fp.fp_fH2, (FLOAT)(fp.fp_vFogDir % pScene->GetCameraPosition()), fp.fp_vFogDir(1), fp.fp_vFogDir(2), fp.fp_vFogDir(3));
++      RT_LogViewerFogHaze(bsc, strF);
+     }
+   }
+ 
+@@ -381,8 +411,14 @@ static void RT_CheckViewerFogHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+     if (penBrush->GetHaze(bsc.GetHazeType(), hp, vCameraDir))
+     {
+       pScene->SetViewerHaze(hp);
++      CTString strH;
++      strH.PrintF("haze col=%08X at=%d dens=%g near=%g far=%g flags=%u", (ULONG)hp.hp_colColor, (INDEX)hp.hp_atType, hp.hp_fDensity, hp.hp_fNear, hp.hp_fFar, (ULONG)hp.hp_ulFlags);
++      RT_LogViewerFogHaze(bsc, strH);
+     }
+   }
++
++  RT_LogViewerFogHaze(bsc, pScene->GetViewerFog() != nullptr ? (pScene->GetViewerHaze() != nullptr ? "fog+haze" : "fog") :
++                           pScene->GetViewerHaze() != nullptr ? "haze" : "none");
+ }
+ 
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index 00a4521f0450e30817a2e952c20dcd31802e0d9b..c3586abd1efbeb51cdb730320e4d000ee5d174fa 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -45,6 +45,10 @@ static INDEX srt_bRasterDepthBehindRefraction = 0;
+ // SSTRE: SE1 fog/haze of the camera sector as RTGL1 distance fog (RgDrawFrameFogParams).
+ // 0 = off (previous behaviour), 1 = fog and haze
+ static INDEX srt_iLegacyFogMode = 0;
++// SSTRE: log the camera sectors' fog/haze lookup when it changes (diagnostics)
++INDEX srt_bLegacyFogLog = 0;
++// SSTRE diagnostics: scale fog/haze distances by this factor (density by its inverse), to test short views
++static FLOAT srt_fLegacyFogDebugScale = 1.0f;
+ 
+ 
+ void SSRT::SSRTMain::InitShellVariables()
+@@ -194,6 +198,8 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("user INDEX srt_bRasterGammaBlend;", &srt_bRasterGammaBlend);
+   _pShell->DeclareSymbol("user INDEX srt_bRasterDepthBehindRefraction;", &srt_bRasterDepthBehindRefraction);
+   _pShell->DeclareSymbol("user INDEX srt_iLegacyFogMode;", &srt_iLegacyFogMode);
++  _pShell->DeclareSymbol("user INDEX srt_bLegacyFogLog;", &srt_bLegacyFogLog);
++  _pShell->DeclareSymbol("user FLOAT srt_fLegacyFogDebugScale;", &srt_fLegacyFogDebugScale);
+ 
+   _pShell->DeclareSymbol("           user FLOAT srt_vAnimatedSunTargetEuler[3];", &_srtGlobals.srt_vAnimatedSunTargetEuler);
+   _pShell->DeclareSymbol("           user INDEX srt_bAnimatedSunRestart;", &_srtGlobals.srt_bAnimatedSunRestart);
+@@ -797,7 +803,28 @@ void SSRT::SSRTMain::EndFrame()
+       l.heightMode = RG_FOG_HEIGHT_MODE_NONE;
+     }
+   }
++  if (srt_fLegacyFogDebugScale > 0.0f && srt_fLegacyFogDebugScale != 1.0f)
++  {
++    for (uint32_t i = 0; i < fogParams.layerCount; i++)
++    {
++      fogLayers[i].distanceStart *= srt_fLegacyFogDebugScale;
++      fogLayers[i].distanceEnd *= srt_fLegacyFogDebugScale;
++      fogLayers[i].density /= srt_fLegacyFogDebugScale;
++    }
++  }
+   frameInfo.pFogParams = fogParams.layerCount > 0 ? &fogParams : nullptr;
++  if (srt_bLegacyFogLog)
++  {
++    static INDEX s_iLast = -1;
++    const INDEX iState = (INDEX)fogParams.layerCount + (currentScene != nullptr ? 10 : 0) + (wasWorldProcessed ? 100 : 0) +
++                         (currentScene != nullptr && currentScene->GetViewerHaze() != nullptr ? 1000 : 0);
++    if (iState != s_iLast)
++    {
++      s_iLast = iState;
++      CPrintF("SSTRE_FOG frame: layers=%d scene=%d world=%d sceneHaze=%d mode=%d\n", (INDEX)fogParams.layerCount, (INDEX)(currentScene != nullptr), (INDEX)wasWorldProcessed,
++              (INDEX)(currentScene != nullptr && currentScene->GetViewerHaze() != nullptr), srt_iLegacyFogMode);
++    }
++  }
+   frameInfo.postEffectParams.pCRT = &crtParams;
+   
+   memcpy(frameInfo.view,        worldRenderInfo.viewMatrix,       16 * sizeof(float));
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp b/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp
+index 1fe1e66d1cde0478e739d3c52df27cc43aceb620..2cbc8e458bbf6cb8d5752ae1bd9ea3da8175dba6 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTModelCulling.cpp
+@@ -343,6 +343,31 @@ static void RT_CheckViewerInHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+ // SSTRE: fog and haze of the sector the camera is in, as SE1 raster uses them
+ // (RenCache.cpp, CRenderer::SetupFogAndHaze): the first such sector wins.
+ // Independent of the per-world tuning haze flag, which controls the water medium only.
++extern INDEX srt_bLegacyFogLog;
++
++static void RT_LogViewerFogHaze(CBrushSector &bsc, const char *what)
++{
++  if (!srt_bLegacyFogLog)
++  {
++    return;
++  }
++  // dedupe: print only when the sector or the result changes
++  static const CBrushSector *s_pLast = nullptr;
++  static CTString s_strLast;
++  CTString str;
++  str.PrintF("SSTRE_FOG sector %d zoning=%d fogType=%d hazeType=%d: %s",
++             (INDEX)bsc.bsc_iInWorld,
++             (INDEX)!!(bsc.bsc_pbmBrushMip->bm_pbrBrush->br_penEntity->en_ulFlags & ENF_ZONING),
++             (INDEX)bsc.GetFogType(), (INDEX)bsc.GetHazeType(), what);
++  if (s_pLast == &bsc && s_strLast == str)
++  {
++    return;
++  }
++  s_pLast = &bsc;
++  s_strLast = str;
++  CPrintF("%s\n", (const char *)str);
++}
++
+ static void RT_CheckViewerFogHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+ {
+   if (pScene->GetViewerFog() != nullptr && pScene->GetViewerHaze() != nullptr)
+@@ -352,12 +377,14 @@ static void RT_CheckViewerFogHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+ 
+   if (!(bsc.bsc_pbmBrushMip->bm_pbrBrush->br_penEntity->en_ulFlags & ENF_ZONING))
+   {
++    RT_LogViewerFogHaze(bsc, "not zoning");
+     return;
+   }
+ 
+   const auto &vCameraPos = FLOATtoDOUBLE(pScene->GetCameraPosition());
+   if (bsc.bsc_bspBSPTree.TestSphere(vCameraPos, 0.01) < 0)
+   {
++    RT_LogViewerFogHaze(bsc, "camera outside");
+     return;
+   }
+ 
+@@ -369,6 +396,9 @@ static void RT_CheckViewerFogHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+     if (penBrush->GetFog(bsc.GetFogType(), fp))
+     {
+       pScene->SetViewerFog(fp);
++      CTString strF;
++      strF.PrintF("fog col=%08X at=%d dens=%g far=%g gt=%d grad=%g h1=%g h2=%g camH=%g dir=%g,%g,%g", (ULONG)fp.fp_colColor, (INDEX)fp.fp_atType, fp.fp_fDensity, fp.fp_fFar, (INDEX)fp.fp_fgtType, fp.fp_fGraduation, fp.fp_fH1, fp.fp_fH2, (FLOAT)(fp.fp_vFogDir % pScene->GetCameraPosition()), fp.fp_vFogDir(1), fp.fp_vFogDir(2), fp.fp_vFogDir(3));
++      RT_LogViewerFogHaze(bsc, strF);
+     }
+   }
+ 
+@@ -381,8 +411,14 @@ static void RT_CheckViewerFogHaze(CBrushSector &bsc, SSRT::Scene *pScene)
+     if (penBrush->GetHaze(bsc.GetHazeType(), hp, vCameraDir))
+     {
+       pScene->SetViewerHaze(hp);
++      CTString strH;
++      strH.PrintF("haze col=%08X at=%d dens=%g near=%g far=%g flags=%u", (ULONG)hp.hp_colColor, (INDEX)hp.hp_atType, hp.hp_fDensity, hp.hp_fNear, hp.hp_fFar, (ULONG)hp.hp_ulFlags);
++      RT_LogViewerFogHaze(bsc, strH);
+     }
+   }
++
++  RT_LogViewerFogHaze(bsc, pScene->GetViewerFog() != nullptr ? (pScene->GetViewerHaze() != nullptr ? "fog+haze" : "fog") :
++                           pScene->GetViewerHaze() != nullptr ? "haze" : "none");
+ }
+ 
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index 00a4521f0450e30817a2e952c20dcd31802e0d9b..c3586abd1efbeb51cdb730320e4d000ee5d174fa 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -45,6 +45,10 @@ static INDEX srt_bRasterDepthBehindRefraction = 0;
+ // SSTRE: SE1 fog/haze of the camera sector as RTGL1 distance fog (RgDrawFrameFogParams).
+ // 0 = off (previous behaviour), 1 = fog and haze
+ static INDEX srt_iLegacyFogMode = 0;
++// SSTRE: log the camera sectors' fog/haze lookup when it changes (diagnostics)
++INDEX srt_bLegacyFogLog = 0;
++// SSTRE diagnostics: scale fog/haze distances by this factor (density by its inverse), to test short views
++static FLOAT srt_fLegacyFogDebugScale = 1.0f;
+ 
+ 
+ void SSRT::SSRTMain::InitShellVariables()
+@@ -194,6 +198,8 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("user INDEX srt_bRasterGammaBlend;", &srt_bRasterGammaBlend);
+   _pShell->DeclareSymbol("user INDEX srt_bRasterDepthBehindRefraction;", &srt_bRasterDepthBehindRefraction);
+   _pShell->DeclareSymbol("user INDEX srt_iLegacyFogMode;", &srt_iLegacyFogMode);
++  _pShell->DeclareSymbol("user INDEX srt_bLegacyFogLog;", &srt_bLegacyFogLog);
++  _pShell->DeclareSymbol("user FLOAT srt_fLegacyFogDebugScale;", &srt_fLegacyFogDebugScale);
+ 
+   _pShell->DeclareSymbol("           user FLOAT srt_vAnimatedSunTargetEuler[3];", &_srtGlobals.srt_vAnimatedSunTargetEuler);
+   _pShell->DeclareSymbol("           user INDEX srt_bAnimatedSunRestart;", &_srtGlobals.srt_bAnimatedSunRestart);
+@@ -797,7 +803,28 @@ void SSRT::SSRTMain::EndFrame()
+       l.heightMode = RG_FOG_HEIGHT_MODE_NONE;
+     }
+   }
++  if (srt_fLegacyFogDebugScale > 0.0f && srt_fLegacyFogDebugScale != 1.0f)
++  {
++    for (uint32_t i = 0; i < fogParams.layerCount; i++)
++    {
++      fogLayers[i].distanceStart *= srt_fLegacyFogDebugScale;
++      fogLayers[i].distanceEnd *= srt_fLegacyFogDebugScale;
++      fogLayers[i].density /= srt_fLegacyFogDebugScale;
++    }
++  }
+   frameInfo.pFogParams = fogParams.layerCount > 0 ? &fogParams : nullptr;
++  if (srt_bLegacyFogLog)
++  {
++    static INDEX s_iLast = -1;
++    const INDEX iState = (INDEX)fogParams.layerCount + (currentScene != nullptr ? 10 : 0) + (wasWorldProcessed ? 100 : 0) +
++                         (currentScene != nullptr && currentScene->GetViewerHaze() != nullptr ? 1000 : 0);
++    if (iState != s_iLast)
++    {
++      s_iLast = iState;
++      CPrintF("SSTRE_FOG frame: layers=%d scene=%d world=%d sceneHaze=%d mode=%d\n", (INDEX)fogParams.layerCount, (INDEX)(currentScene != nullptr), (INDEX)wasWorldProcessed,
++              (INDEX)(currentScene != nullptr && currentScene->GetViewerHaze() != nullptr), srt_iLegacyFogMode);
++    }
++  }
+   frameInfo.postEffectParams.pCRT = &crtParams;
+   
+   memcpy(frameInfo.view,        worldRenderInfo.viewMatrix,       16 * sizeof(float));

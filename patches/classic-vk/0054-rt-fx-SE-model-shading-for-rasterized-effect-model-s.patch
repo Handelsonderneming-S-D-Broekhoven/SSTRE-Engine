@@ -1,0 +1,466 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 18:43:38 +0100
+Subject: [PATCH] rt(fx): SE model shading for rasterized effect model surfaces
+
+In RT, translucent, additive and multiplicative model surfaces are
+rasterized with their blend function on top of the ray-traced image and
+receive no light. Serious-Engine-RT gave them the plain surface colour,
+while SE raster multiplies it per vertex by the model light found from
+the shadow map under the model (CRenderer::FindModelLights, then the
+entity's AdjustShadingParameters). Shaded additive light-beam models
+therefore show at full surface colour in RT, much brighter than in
+raster, and their geometry outlines become visible.
+
+srt_iEffectModelShading (default 1; 0 = previous behaviour): for models
+with alpha surfaces the RT layer looks up the SE model lights through a
+private CRenderer instance (RT_FindModelLights), lets UnpackFrame
+compute the SE per-vertex light (RT_PrepareModelShading, no
+overbrighting) and passes per-vertex colours for non-fullbright
+blended surfaces to the rasterized upload. Ray-traced surfaces and
+fullbright surfaces are unchanged.
+
+(from m01/fxt 9e244975)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Engine/Models/RenderModel_View.cpp        | 17 ++++++
+ SamTFE/Sources/Engine/Raytracing/RTModels.cpp | 56 ++++++++++++++++++-
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     |  1 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  4 ++
+ .../Sources/Engine/Raytracing/SSRTObjects.h   |  2 +
+ SamTFE/Sources/Engine/Raytracing/Scene.cpp    |  2 +-
+ SamTFE/Sources/Engine/Rendering/Render.cpp    | 11 ++++
+ .../Engine/Models/RenderModel_View.cpp        | 17 ++++++
+ SamTSE/Sources/Engine/Raytracing/RTModels.cpp | 56 ++++++++++++++++++-
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     |  1 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  4 ++
+ .../Sources/Engine/Raytracing/SSRTObjects.h   |  2 +
+ SamTSE/Sources/Engine/Raytracing/Scene.cpp    |  2 +-
+ SamTSE/Sources/Engine/Rendering/Render.cpp    | 11 ++++
+ 14 files changed, 180 insertions(+), 6 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Models/RenderModel_View.cpp b/SamTFE/Sources/Engine/Models/RenderModel_View.cpp
+index 90c0ef681d5bdc0e17a20463e0f4d292d8083102..de1850ef9782e2ef10cb5600cf3ad871f242887a 100644
+--- a/SamTFE/Sources/Engine/Models/RenderModel_View.cpp
++++ b/SamTFE/Sources/Engine/Models/RenderModel_View.cpp
+@@ -1746,6 +1746,23 @@ colEnd:
+ 
+ 
+ 
++// FXT (M0.1): prepare the per-vertex shading of UnpackFrame for the RT layer, as RenderModel_View
++// does without overbrighting (the RT rasterizer has no second modulation pass)
++void RT_PrepareModelShading(CRenderModel &rm)
++{
++  const COLOR colL = AdjustColor( rm.rm_colLight,   _slShdHueShift, _slShdSaturation);
++  const COLOR colA = AdjustColor( rm.rm_colAmbient, _slShdHueShift, _slShdSaturation);
++  const INDEX iBright = 1;
++  _slLR = (colL & CT_RMASK)>>(CT_RSHIFT-iBright);
++  _slLG = (colL & CT_GMASK)>>(CT_GSHIFT-iBright);
++  _slLB = (colL & CT_BMASK)>>(CT_BSHIFT-iBright);
++  _slAR = (colA & CT_RMASK)>>(CT_RSHIFT-iBright);
++  _slAG = (colA & CT_GMASK)>>(CT_GSHIFT-iBright);
++  _slAB = (colA & CT_BMASK)>>(CT_BSHIFT-iBright);
++  rm.rm_vLightObj = rm.rm_vLightDirection * !rm.rm_mObjectRotation;
++}
++
++
+ // BEGIN MODEL RENDERING *******************************************************************************
+ 
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+index 28ad01dfc6266bca8781960eed5b95b41af1ae58..04312228275c46952e1c3916cce1c85f6cc7987b 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -45,6 +45,13 @@ static uint32_t RT_ModelPartIndex = 0;
+ 
+ static bool RT_IsInvisibleEnemy = false;
+ 
++// FXT (M0.1): SE model shading for rasterized effect surfaces (srt_iEffectModelShading)
++extern BOOL RT_FindModelLights(CEntity &en, const CPlacement3D &plModel, COLOR &colLight, COLOR &colAmbient, FLOAT3D &vLightDirection);
++extern void RT_PrepareModelShading(CRenderModel &rm);
++static bool RT_bLegacyModelShading = false;
++// set per model view: per-vertex colours were shaded for at least one rasterized surface
++static bool RT_bVertexColorsShaded = false;
++
+ 
+ 
+ struct RT_VertexData
+@@ -619,6 +626,14 @@ static void FlushModelInfo(ULONG entityID,
+   }
+ 
+ 
++  // FXT: rasterized parts with SE shading take their colour per vertex
++  if (RT_bVertexColorsShaded && modelInfo.isRasterized && !isFullBright &&
++      (stt == STT_TRANSLUCENT || stt == STT_ADD || stt == STT_MULTIPLY))
++  {
++    modelInfo.vertexColors = vd.pColors;
++    modelInfo.color = Vector<FLOAT, 4>(1, 1, 1, 1);
++  }
++
+   RT_ModelCensusRecord((int)stt, forceTranslucency, isFullBright, td, modelInfo);
+ 
+   // ignore rasterized parts of first person viewer
+@@ -1018,6 +1033,12 @@ static void RT_RenderModel_View(ULONG entityID, CModelObject &mo, CRenderModel &
+   const BOOL bNeedNormals = true;
+ 
+   extern void UnpackFrame(CRenderModel & rm, BOOL bKeepNormals);
++  // FXT: with SE shading, UnpackFrame fills pcolMipBase with the SE per-vertex light colours
++  if (RT_bLegacyModelShading)
++  {
++    RT_PrepareModelShading(rm);
++  }
++  RT_bVertexColorsShaded = false;
+   UnpackFrame(rm, bNeedNormals);
+ 
+   // PREPARE SURFACE VERTICES ------------------------------------------------------------------------
+@@ -1140,9 +1161,25 @@ static void RT_RenderModel_View(ULONG entityID, CModelObject &mo, CRenderModel &
+       // setup color array
+       // RT: pcolMipBase is an array that holds light color,
+       // we don't need it, so just set overall diffuse color for whole surface 
+-      for (INDEX iSrfVx = 0; iSrfVx < ctSrfVx; iSrfVx++)
++      // FXT: except for blended, non-fullbright surfaces with SE shading: they are rasterized and unlit
++      // by RT, so they get the SE per-vertex light like RenderModel_View
++      const SurfaceTranslucencyType sttSrf = ms.ms_sttTranslucencyType;
++      const bool shadeSrf = RT_bLegacyModelShading && ms.ms_sstShadingType != SST_FULLBRIGHT &&
++        (sttSrf == STT_TRANSLUCENT || sttSrf == STT_ADD || sttSrf == STT_MULTIPLY);
++      if (shadeSrf)
++      {
++        for (INDEX iSrfVx = 0; iSrfVx < ctSrfVx; iSrfVx++)
++        {
++          pcolSrfBase[ iSrfVx ].MultiplyRGBCopyA1(colSrfDiff, pcolMipBase[ puwSrfToMip[ iSrfVx ] ]);
++        }
++        RT_bVertexColorsShaded = true;
++      }
++      else
+       {
+-        pcolSrfBase[ iSrfVx ] = colSrfDiff;
++        for (INDEX iSrfVx = 0; iSrfVx < ctSrfVx; iSrfVx++)
++        {
++          pcolSrfBase[ iSrfVx ] = colSrfDiff;
++        }
+       }
+     }
+   }
+@@ -1263,12 +1300,26 @@ static void RT_RenderOneModel(CEntity &en,
+ 
+   RT_IsInvisibleEnemy = scene->GetCustomInfo()->IsInvisibleEnemy(&en, colLight, colAmbient, hasShadows);
+ 
++  // FXT: SE model light lookup; only used for rasterized (blended, unlit) surfaces, see RT_RenderModel_View
++  COLOR colLegacyLight   = C_GRAY;
++  COLOR colLegacyAmbient = C_dGRAY;
++  FLOAT3D vLegacyLightDirection( 1.0f, -1.0f, 1.0f);
++  RT_bLegacyModelShading = _srtGlobals.srt_iEffectModelShading > 0 && !(en.en_ulFlags & ENF_BACKGROUND) && moModel.HasAlpha();
++  if (RT_bLegacyModelShading)
++  {
++    RT_FindModelLights(en, plModel, colLegacyLight, colLegacyAmbient, vLegacyLightDirection);
++    en.AdjustShadingParameters(vLegacyLightDirection, colLegacyLight, colLegacyAmbient);
++  }
++
+   // prepare render model structure
+   CRenderModel rm;
+   rm.rm_fDistanceFactor = fDistanceFactor;
+ 
+   // RT: for calculating rotaion matrix and setting position vector
+   rm.SetObjectPlacement(plModel);
++  rm.rm_vLightDirection = vLegacyLightDirection;
++  rm.rm_colLight = colLegacyLight;
++  rm.rm_colAmbient = colLegacyAmbient;
+ 
+   // TODO: RT: alpha
+   // moModel->HasAlpha()
+@@ -1300,6 +1351,7 @@ static void RT_RenderOneModel(CEntity &en,
+ 
+   // RT: process a model with all its attachmnets
+   RT_RenderModel(en.en_ulID, moModel, rm, en.en_ulFlags & ENF_BACKGROUND, attchPath, 0, scene);
++  RT_bLegacyModelShading = false;
+ 
+   extern CStaticStackArray<CRenderModel> _armRenderModels;
+   _armRenderModels.PopAll();
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index e057681ccdcacbaf188db4d24afa9206604e1c00..e746b68e263f0adf0337d0f91bc320a1542bbdb3 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -67,6 +67,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("           user INDEX srt_iEffectCensus;", &_srtGlobals.srt_iEffectCensus);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentBrushMode;", &_srtGlobals.srt_iTranslucentBrushMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iAdditiveEffectMode;", &_srtGlobals.srt_iAdditiveEffectMode);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iEffectModelShading;", &_srtGlobals.srt_iEffectModelShading);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTexturesOriginalSRGB;", &_srtGlobals.srt_bTexturesOriginalSRGB);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreDynamicTexCoords;", &_srtGlobals.srt_bIgnoreDynamicTexCoords);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreWaterEffectTextureUpdates;", &_srtGlobals.srt_bIgnoreWaterEffectTextureUpdates);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 2d3147a23f1685208e8ab25f42bd62965eef1f21..584ac1e3c0bc0fafbdf318b94354388a0848402f 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -46,6 +46,10 @@ struct SSRTGlobals
+   // particles and models); 1 = additive/multiplicative effects (particles PBT_ADD/PBT_ADDALPHA,
+   // model surfaces STT_ADD/STT_MULTIPLY) are always rasterized with their blend function.
+   INDEX srt_iAdditiveEffectMode = 1;
++  // FXT (M0.1): 0 = Serious-Engine-RT behaviour (rasterized translucent/additive model surfaces use the
++  // surface colour only); 1 = apply SE model shading (FindModelLights + AdjustShadingParameters,
++  // per-vertex as in RenderModel_View) to non-fullbright rasterized model surfaces, as raster does
++  INDEX srt_iEffectModelShading = 1;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+   // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h b/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
+index ab8f646c3a3efa8b333d8228b6d9a2874f7446c9..dfb4e6c3fb4694a4c785d0454504cb099b9574cd 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
+@@ -81,6 +81,8 @@ public:
+ struct CModelGeometry : public CAbstractGeometry
+ {
+   Vector<FLOAT, 4>    color;
++  // FXT: per-vertex colours (SE shading) for rasterized parts, or null
++  const GFXColor      *vertexColors = nullptr;
+ 
+   bool                invertedNormals;
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.cpp b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+index 2116147ef4ccb992123b418247b1cc1ae97051b3..689fc90e91f7faa98eba99dd1e6c354eef335715 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+@@ -305,7 +305,7 @@ void SSRT::Scene::AddModel(const CModelGeometry &model)
+     RgRasterizedGeometryVertexArrays vertInfo = {};
+     vertInfo.pVertexData = model.vertices;
+     vertInfo.pTexCoordData = model.texCoordLayers[0];
+-    vertInfo.pColorData = nullptr;
++    vertInfo.pColorData = model.vertexColors;
+     vertInfo.vertexStride = sizeof(GFXVertex);
+     vertInfo.texCoordStride = sizeof(GFXTexCoord);
+     vertInfo.colorStride = sizeof(GFXColor);
+diff --git a/SamTFE/Sources/Engine/Rendering/Render.cpp b/SamTFE/Sources/Engine/Rendering/Render.cpp
+index 0a9e84dc8dfedc5f93fc6a651358516f58d73df3..a2a604a7581e6546af2bc3e622f3a8fa7a251308 100644
+--- a/SamTFE/Sources/Engine/Rendering/Render.cpp
++++ b/SamTFE/Sources/Engine/Rendering/Render.cpp
+@@ -83,6 +83,17 @@ extern CStaticStackArray<GFXVertex3> _avtxScene;
+ static CRenderer _areRenderers[MAX_RENDERERS];
+ static BOOL _bMirrorDrawn = FALSE;
+ 
++// FXT (M0.1): the SE model light lookup (CRenderer::FindModelLights) for the RT layer, which has no
++// CRenderer of its own; a separate instance so the raster renderers are never touched
++static CRenderer _reRTModelLights;
++BOOL RT_FindModelLights(CEntity &en, const CPlacement3D &plModel, COLOR &colLight, COLOR &colAmbient, FLOAT3D &vLightDirection)
++{
++  _reRTModelLights.re_pwoWorld = en.en_pwoWorld;
++  FLOAT fTotalShadowIntensity = 0.0f;
++  FLOATplane3D plFloorPlane(FLOAT3D(0.0f, 1.0f, 0.0f), 0.0f);
++  return _reRTModelLights.FindModelLights(en, plModel, colLight, colAmbient, fTotalShadowIntensity, vLightDirection, plFloorPlane);
++}
++
+ extern INDEX wld_bAlwaysAddAll;
+ extern INDEX wld_bRenderEmptyBrushes;
+ extern INDEX wld_bRenderDetailPolygons;
+diff --git a/SamTSE/Sources/Engine/Models/RenderModel_View.cpp b/SamTSE/Sources/Engine/Models/RenderModel_View.cpp
+index 90c0ef681d5bdc0e17a20463e0f4d292d8083102..de1850ef9782e2ef10cb5600cf3ad871f242887a 100644
+--- a/SamTSE/Sources/Engine/Models/RenderModel_View.cpp
++++ b/SamTSE/Sources/Engine/Models/RenderModel_View.cpp
+@@ -1746,6 +1746,23 @@ colEnd:
+ 
+ 
+ 
++// FXT (M0.1): prepare the per-vertex shading of UnpackFrame for the RT layer, as RenderModel_View
++// does without overbrighting (the RT rasterizer has no second modulation pass)
++void RT_PrepareModelShading(CRenderModel &rm)
++{
++  const COLOR colL = AdjustColor( rm.rm_colLight,   _slShdHueShift, _slShdSaturation);
++  const COLOR colA = AdjustColor( rm.rm_colAmbient, _slShdHueShift, _slShdSaturation);
++  const INDEX iBright = 1;
++  _slLR = (colL & CT_RMASK)>>(CT_RSHIFT-iBright);
++  _slLG = (colL & CT_GMASK)>>(CT_GSHIFT-iBright);
++  _slLB = (colL & CT_BMASK)>>(CT_BSHIFT-iBright);
++  _slAR = (colA & CT_RMASK)>>(CT_RSHIFT-iBright);
++  _slAG = (colA & CT_GMASK)>>(CT_GSHIFT-iBright);
++  _slAB = (colA & CT_BMASK)>>(CT_BSHIFT-iBright);
++  rm.rm_vLightObj = rm.rm_vLightDirection * !rm.rm_mObjectRotation;
++}
++
++
+ // BEGIN MODEL RENDERING *******************************************************************************
+ 
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+index 28ad01dfc6266bca8781960eed5b95b41af1ae58..04312228275c46952e1c3916cce1c85f6cc7987b 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -45,6 +45,13 @@ static uint32_t RT_ModelPartIndex = 0;
+ 
+ static bool RT_IsInvisibleEnemy = false;
+ 
++// FXT (M0.1): SE model shading for rasterized effect surfaces (srt_iEffectModelShading)
++extern BOOL RT_FindModelLights(CEntity &en, const CPlacement3D &plModel, COLOR &colLight, COLOR &colAmbient, FLOAT3D &vLightDirection);
++extern void RT_PrepareModelShading(CRenderModel &rm);
++static bool RT_bLegacyModelShading = false;
++// set per model view: per-vertex colours were shaded for at least one rasterized surface
++static bool RT_bVertexColorsShaded = false;
++
+ 
+ 
+ struct RT_VertexData
+@@ -619,6 +626,14 @@ static void FlushModelInfo(ULONG entityID,
+   }
+ 
+ 
++  // FXT: rasterized parts with SE shading take their colour per vertex
++  if (RT_bVertexColorsShaded && modelInfo.isRasterized && !isFullBright &&
++      (stt == STT_TRANSLUCENT || stt == STT_ADD || stt == STT_MULTIPLY))
++  {
++    modelInfo.vertexColors = vd.pColors;
++    modelInfo.color = Vector<FLOAT, 4>(1, 1, 1, 1);
++  }
++
+   RT_ModelCensusRecord((int)stt, forceTranslucency, isFullBright, td, modelInfo);
+ 
+   // ignore rasterized parts of first person viewer
+@@ -1018,6 +1033,12 @@ static void RT_RenderModel_View(ULONG entityID, CModelObject &mo, CRenderModel &
+   const BOOL bNeedNormals = true;
+ 
+   extern void UnpackFrame(CRenderModel & rm, BOOL bKeepNormals);
++  // FXT: with SE shading, UnpackFrame fills pcolMipBase with the SE per-vertex light colours
++  if (RT_bLegacyModelShading)
++  {
++    RT_PrepareModelShading(rm);
++  }
++  RT_bVertexColorsShaded = false;
+   UnpackFrame(rm, bNeedNormals);
+ 
+   // PREPARE SURFACE VERTICES ------------------------------------------------------------------------
+@@ -1140,9 +1161,25 @@ static void RT_RenderModel_View(ULONG entityID, CModelObject &mo, CRenderModel &
+       // setup color array
+       // RT: pcolMipBase is an array that holds light color,
+       // we don't need it, so just set overall diffuse color for whole surface 
+-      for (INDEX iSrfVx = 0; iSrfVx < ctSrfVx; iSrfVx++)
++      // FXT: except for blended, non-fullbright surfaces with SE shading: they are rasterized and unlit
++      // by RT, so they get the SE per-vertex light like RenderModel_View
++      const SurfaceTranslucencyType sttSrf = ms.ms_sttTranslucencyType;
++      const bool shadeSrf = RT_bLegacyModelShading && ms.ms_sstShadingType != SST_FULLBRIGHT &&
++        (sttSrf == STT_TRANSLUCENT || sttSrf == STT_ADD || sttSrf == STT_MULTIPLY);
++      if (shadeSrf)
++      {
++        for (INDEX iSrfVx = 0; iSrfVx < ctSrfVx; iSrfVx++)
++        {
++          pcolSrfBase[ iSrfVx ].MultiplyRGBCopyA1(colSrfDiff, pcolMipBase[ puwSrfToMip[ iSrfVx ] ]);
++        }
++        RT_bVertexColorsShaded = true;
++      }
++      else
+       {
+-        pcolSrfBase[ iSrfVx ] = colSrfDiff;
++        for (INDEX iSrfVx = 0; iSrfVx < ctSrfVx; iSrfVx++)
++        {
++          pcolSrfBase[ iSrfVx ] = colSrfDiff;
++        }
+       }
+     }
+   }
+@@ -1263,12 +1300,26 @@ static void RT_RenderOneModel(CEntity &en,
+ 
+   RT_IsInvisibleEnemy = scene->GetCustomInfo()->IsInvisibleEnemy(&en, colLight, colAmbient, hasShadows);
+ 
++  // FXT: SE model light lookup; only used for rasterized (blended, unlit) surfaces, see RT_RenderModel_View
++  COLOR colLegacyLight   = C_GRAY;
++  COLOR colLegacyAmbient = C_dGRAY;
++  FLOAT3D vLegacyLightDirection( 1.0f, -1.0f, 1.0f);
++  RT_bLegacyModelShading = _srtGlobals.srt_iEffectModelShading > 0 && !(en.en_ulFlags & ENF_BACKGROUND) && moModel.HasAlpha();
++  if (RT_bLegacyModelShading)
++  {
++    RT_FindModelLights(en, plModel, colLegacyLight, colLegacyAmbient, vLegacyLightDirection);
++    en.AdjustShadingParameters(vLegacyLightDirection, colLegacyLight, colLegacyAmbient);
++  }
++
+   // prepare render model structure
+   CRenderModel rm;
+   rm.rm_fDistanceFactor = fDistanceFactor;
+ 
+   // RT: for calculating rotaion matrix and setting position vector
+   rm.SetObjectPlacement(plModel);
++  rm.rm_vLightDirection = vLegacyLightDirection;
++  rm.rm_colLight = colLegacyLight;
++  rm.rm_colAmbient = colLegacyAmbient;
+ 
+   // TODO: RT: alpha
+   // moModel->HasAlpha()
+@@ -1300,6 +1351,7 @@ static void RT_RenderOneModel(CEntity &en,
+ 
+   // RT: process a model with all its attachmnets
+   RT_RenderModel(en.en_ulID, moModel, rm, en.en_ulFlags & ENF_BACKGROUND, attchPath, 0, scene);
++  RT_bLegacyModelShading = false;
+ 
+   extern CStaticStackArray<CRenderModel> _armRenderModels;
+   _armRenderModels.PopAll();
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index e057681ccdcacbaf188db4d24afa9206604e1c00..e746b68e263f0adf0337d0f91bc320a1542bbdb3 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -67,6 +67,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("           user INDEX srt_iEffectCensus;", &_srtGlobals.srt_iEffectCensus);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentBrushMode;", &_srtGlobals.srt_iTranslucentBrushMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iAdditiveEffectMode;", &_srtGlobals.srt_iAdditiveEffectMode);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iEffectModelShading;", &_srtGlobals.srt_iEffectModelShading);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTexturesOriginalSRGB;", &_srtGlobals.srt_bTexturesOriginalSRGB);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreDynamicTexCoords;", &_srtGlobals.srt_bIgnoreDynamicTexCoords);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreWaterEffectTextureUpdates;", &_srtGlobals.srt_bIgnoreWaterEffectTextureUpdates);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 2d3147a23f1685208e8ab25f42bd62965eef1f21..584ac1e3c0bc0fafbdf318b94354388a0848402f 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -46,6 +46,10 @@ struct SSRTGlobals
+   // particles and models); 1 = additive/multiplicative effects (particles PBT_ADD/PBT_ADDALPHA,
+   // model surfaces STT_ADD/STT_MULTIPLY) are always rasterized with their blend function.
+   INDEX srt_iAdditiveEffectMode = 1;
++  // FXT (M0.1): 0 = Serious-Engine-RT behaviour (rasterized translucent/additive model surfaces use the
++  // surface colour only); 1 = apply SE model shading (FindModelLights + AdjustShadingParameters,
++  // per-vertex as in RenderModel_View) to non-fullbright rasterized model surfaces, as raster does
++  INDEX srt_iEffectModelShading = 1;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+   // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h b/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
+index ab8f646c3a3efa8b333d8228b6d9a2874f7446c9..dfb4e6c3fb4694a4c785d0454504cb099b9574cd 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
+@@ -81,6 +81,8 @@ public:
+ struct CModelGeometry : public CAbstractGeometry
+ {
+   Vector<FLOAT, 4>    color;
++  // FXT: per-vertex colours (SE shading) for rasterized parts, or null
++  const GFXColor      *vertexColors = nullptr;
+ 
+   bool                invertedNormals;
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.cpp b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+index 2116147ef4ccb992123b418247b1cc1ae97051b3..689fc90e91f7faa98eba99dd1e6c354eef335715 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+@@ -305,7 +305,7 @@ void SSRT::Scene::AddModel(const CModelGeometry &model)
+     RgRasterizedGeometryVertexArrays vertInfo = {};
+     vertInfo.pVertexData = model.vertices;
+     vertInfo.pTexCoordData = model.texCoordLayers[0];
+-    vertInfo.pColorData = nullptr;
++    vertInfo.pColorData = model.vertexColors;
+     vertInfo.vertexStride = sizeof(GFXVertex);
+     vertInfo.texCoordStride = sizeof(GFXTexCoord);
+     vertInfo.colorStride = sizeof(GFXColor);
+diff --git a/SamTSE/Sources/Engine/Rendering/Render.cpp b/SamTSE/Sources/Engine/Rendering/Render.cpp
+index 0a9e84dc8dfedc5f93fc6a651358516f58d73df3..a2a604a7581e6546af2bc3e622f3a8fa7a251308 100644
+--- a/SamTSE/Sources/Engine/Rendering/Render.cpp
++++ b/SamTSE/Sources/Engine/Rendering/Render.cpp
+@@ -83,6 +83,17 @@ extern CStaticStackArray<GFXVertex3> _avtxScene;
+ static CRenderer _areRenderers[MAX_RENDERERS];
+ static BOOL _bMirrorDrawn = FALSE;
+ 
++// FXT (M0.1): the SE model light lookup (CRenderer::FindModelLights) for the RT layer, which has no
++// CRenderer of its own; a separate instance so the raster renderers are never touched
++static CRenderer _reRTModelLights;
++BOOL RT_FindModelLights(CEntity &en, const CPlacement3D &plModel, COLOR &colLight, COLOR &colAmbient, FLOAT3D &vLightDirection)
++{
++  _reRTModelLights.re_pwoWorld = en.en_pwoWorld;
++  FLOAT fTotalShadowIntensity = 0.0f;
++  FLOATplane3D plFloorPlane(FLOAT3D(0.0f, 1.0f, 0.0f), 0.0f);
++  return _reRTModelLights.FindModelLights(en, plModel, colLight, colAmbient, fTotalShadowIntensity, vLightDirection, plFloorPlane);
++}
++
+ extern INDEX wld_bAlwaysAddAll;
+ extern INDEX wld_bRenderEmptyBrushes;
+ extern INDEX wld_bRenderDetailPolygons;

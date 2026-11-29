@@ -1,0 +1,1433 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 20:00:54 +0100
+Subject: [PATCH] Rasterized: optional gamma-space blending and depth behind
+ refraction
+
+RgDrawFrameRasterizedParams (RgDrawFrameInfo::pRasterizedParams, null = off):
+- blendInGammaSpace: rasterized geometry drawn into the final image is
+  blended in gamma space (2.2), as on a traditional 8-bit back buffer.
+  CmRasterGamma.comp encodes the final image before the draw and decodes
+  it after; pixels the geometry did not change get their exact original
+  value back (copy in the new RasterGammaOriginal framebuffer), so the
+  round trip adds no quantization error there. The fragment shader writes
+  gamma-encoded colour via specialization constant 1 (separate pipeline
+  set); lens flares are drawn after the decode, unchanged.
+- depthBehindRefraction: the depth buffer for that geometry is the NDC
+  depth of the surface seen through refractive geometry (new DepthRaster
+  framebuffer, written by the primary and reflect/refract raygen; never
+  closer than the first hit); checkerboarded split pixels take the
+  farthest of their horizontal split neighbours.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Include/RTGL1/RTGL1.h                      |  13 +
+ Source/DepthCopying.cpp                    |   7 +-
+ Source/DepthCopying.h                      |   3 +-
+ Source/Generated/GenerateShaderCommon.py   |   4 +
+ Source/Generated/ShaderCommonCFramebuf.cpp |  64 +++--
+ Source/Generated/ShaderCommonCFramebuf.h   |  88 +++---
+ Source/Generated/ShaderCommonGLSL.h        | 318 +++++++++++----------
+ Source/RasterPass.cpp                      |  15 +-
+ Source/RasterPass.h                        |   6 +-
+ Source/Rasterizer.cpp                      | 140 ++++++++-
+ Source/Rasterizer.h                        |  10 +-
+ Source/RasterizerPipelines.cpp             |  27 +-
+ Source/RasterizerPipelines.h               |   5 +-
+ Source/ShaderManager.cpp                   |   1 +
+ Source/Shaders/CmRasterGamma.comp          |  74 +++++
+ Source/Shaders/RaygenPrimary.inl           |  17 +-
+ Source/Shaders/RsDepthCopying.frag         |  29 +-
+ Source/Shaders/RsRasterizer.frag           |   7 +
+ Source/VulkanDevice.cpp                    |   2 +-
+ 19 files changed, 581 insertions(+), 249 deletions(-)
+
+diff --git a/Include/RTGL1/RTGL1.h b/Include/RTGL1/RTGL1.h
+index c9910790ec0187586d711ede069f96097d3563b0..f2eba9b3801a764a190cbda62c25e03d3d3bad28 100644
+--- a/Include/RTGL1/RTGL1.h
++++ b/Include/RTGL1/RTGL1.h
+@@ -1142,6 +1142,17 @@ typedef enum RgDrawFrameRayCullFlagBits
+ } RgDrawFrameRayCullFlagBits;
+ typedef RgFlags RgDrawFrameRayCullFlags;
+ 
++typedef struct RgDrawFrameRasterizedParams
++{
++    // If true, rasterized geometry that is drawn into the final image (RG_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT)
++    // is blended in gamma space (gamma 2.2), as on a traditional 8-bit back buffer, instead of in linear space.
++    // Pixels that the rasterized geometry does not change keep their exact value.
++    RgBool32    blendInGammaSpace;
++    // If true, the depth buffer for that rasterized geometry is the depth of the surface seen through
++    // refractive geometry (water, glass), instead of the depth of the refractive surface itself.
++    RgBool32    depthBehindRefraction;
++} RgDrawFrameRasterizedParams;
++
+ typedef struct RgDrawFrameInfo
+ {
+     // View and projection matrices are column major.
+@@ -1175,6 +1186,8 @@ typedef struct RgDrawFrameInfo
+     const RgDrawFrameLensFlareParams            *pLensFlareParams;
+     const RgDrawFrameDebugParams                *pDebugParams;
+     RgDrawFramePostEffectsParams                postEffectParams;
++    // Set to null, to use default values (all false).
++    const RgDrawFrameRasterizedParams           *pRasterizedParams;
+ 
+ } RgDrawFrameInfo;
+ 
+diff --git a/Source/DepthCopying.cpp b/Source/DepthCopying.cpp
+index 9012991f057a4c7803fdd0ac46a1871aef73f34c..1ac88da9616a21765e14b612b282a53f750873e1 100644
+--- a/Source/DepthCopying.cpp
++++ b/Source/DepthCopying.cpp
+@@ -53,7 +53,8 @@ RTGL1::DepthCopying::~DepthCopying()
+ 
+ void RTGL1::DepthCopying::Process(VkCommandBuffer cmd, uint32_t frameIndex, 
+                                const std::shared_ptr<Framebuffers> &storageFramebuffers, 
+-                               uint32_t width, uint32_t height, bool justClear)
++                               uint32_t width, uint32_t height, bool justClear,
++                               bool depthBehindRefraction)
+ {
+     assert(renderPass && framebuffers[frameIndex] && pipeline && pipelineLayout);
+ 
+@@ -89,7 +90,7 @@ void RTGL1::DepthCopying::Process(VkCommandBuffer cmd, uint32_t frameIndex,
+                                 0, 1, &descSet,
+                                 0, nullptr);
+ 
+-        uint32_t push[] = { width, height };
++        uint32_t push[] = { width, height, depthBehindRefraction ? 1u : 0u };
+         vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
+ 
+         vkCmdDraw(cmd, 6, 1, 0, 0);
+@@ -204,7 +205,7 @@ void RTGL1::DepthCopying::CreatePipelineLayout(VkDescriptorSetLayout fbSetLayout
+ {
+     VkPushConstantRange push = {};
+     push.offset = 0;
+-    push.size = sizeof(uint32_t) * 2;
++    push.size = sizeof(uint32_t) * 3;
+     push.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+ 
+     VkPipelineLayoutCreateInfo layoutInfo = {};
+diff --git a/Source/DepthCopying.h b/Source/DepthCopying.h
+index f6b7e52bee4b264f13da230f3f4cdd3bed080d44..dbbbedd3392219a2220595ff08d73514ddd1ee06 100644
+--- a/Source/DepthCopying.h
++++ b/Source/DepthCopying.h
+@@ -47,7 +47,8 @@ public:
+     void Process(VkCommandBuffer cmd, uint32_t frameIndex,
+                  const std::shared_ptr<Framebuffers> &storageFramebuffers,
+                  uint32_t width, uint32_t height,
+-                 bool justClear);
++                 bool justClear,
++                 bool depthBehindRefraction = false);
+ 
+     void CreateFramebuffers(VkImageView pDepthAttchViews[MAX_FRAMES_IN_FLIGHT], uint32_t width, uint32_t height);
+     void DestroyFramebuffers();
+diff --git a/Source/Generated/GenerateShaderCommon.py b/Source/Generated/GenerateShaderCommon.py
+index f888c2a443f9bd4471fb09d02686c9b1b321eabe..1a03e4315622c88d9b385922a525424a42de4cb4 100644
+--- a/Source/Generated/GenerateShaderCommon.py
++++ b/Source/Generated/GenerateShaderCommon.py
+@@ -765,6 +765,10 @@ FRAMEBUFFERS = {
+     # bilinear for bloom
+     "PreFinal"                          : (TYPE_PACK_11,    COMPONENT_RGB,  FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+     "Final"                             : (TYPE_PACK_11,    COMPONENT_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT),
++    # copy of Final before rasterized geometry is blended in gamma space (RgDrawFrameRasterizedParams)
++    "RasterGammaOriginal"               : (TYPE_PACK_11,    COMPONENT_RGB,  0),
++    # NDC depth for the rasterized geometry: first hit, or the surface seen through refractive geometry
++    "DepthRaster"                       : (TYPE_FLOAT32,    COMPONENT_R,    0),
+ 
+     "UpscaledPing"                      : (TYPE_PACK_11,    COMPONENT_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),  # dst for DLSS and blitting in,
+     "UpscaledPong"                      : (TYPE_PACK_11,    COMPONENT_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),  #       src for WipeEffectSource 
+diff --git a/Source/Generated/ShaderCommonCFramebuf.cpp b/Source/Generated/ShaderCommonCFramebuf.cpp
+index 19ee19e345ea1cdce530b18810387a3c498dab16..2dfa7408b2a45a3e21c12b70c580b03e5d54690c 100644
+--- a/Source/Generated/ShaderCommonCFramebuf.cpp
++++ b/Source/Generated/ShaderCommonCFramebuf.cpp
+@@ -2,7 +2,7 @@
+ 
+ #include "ShaderCommonCFramebuf.h"
+ 
+-const uint32_t RTGL1::ShFramebuffers_Count = 70;
++const uint32_t RTGL1::ShFramebuffers_Count = 72;
+ 
+ const VkFormat RTGL1::ShFramebuffers_Formats[] = 
+ {
+@@ -34,6 +34,8 @@ const VkFormat RTGL1::ShFramebuffers_Formats[] =
+     VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+     VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+     VK_FORMAT_B10G11R11_UFLOAT_PACK32,
++    VK_FORMAT_R32_SFLOAT,
++    VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+     VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+     VK_FORMAT_R32_SFLOAT,
+     VK_FORMAT_R16G16_SFLOAT,
+@@ -107,6 +109,8 @@ const RTGL1::FramebufferImageFlags RTGL1::ShFramebuffers_Flags[] =
+     0,
+     RTGL1::FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_BILINEAR_SAMPLER,
+     RTGL1::FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_IS_ATTACHMENT,
++    0,
++    0,
+     RTGL1::FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_IS_ATTACHMENT | RTGL1::FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_UPSCALED_SIZE | RTGL1::FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_USAGE_TRANSFER,
+     RTGL1::FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_IS_ATTACHMENT | RTGL1::FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_UPSCALED_SIZE | RTGL1::FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_USAGE_TRANSFER,
+     0,
+@@ -224,6 +228,8 @@ const uint32_t RTGL1::ShFramebuffers_Bindings[] =
+     67,
+     68,
+     69,
++    70,
++    71,
+ };
+ 
+ const uint32_t RTGL1::ShFramebuffers_BindingsSwapped[] = 
+@@ -259,27 +265,27 @@ const uint32_t RTGL1::ShFramebuffers_BindingsSwapped[] =
+     28,
+     29,
+     30,
+-    32,
+     31,
++    32,
+     34,
+     33,
+     36,
+     35,
+-    37,
+     38,
++    37,
+     39,
+-    41,
+     40,
+-    42,
++    41,
+     43,
+-    45,
++    42,
+     44,
++    45,
+     47,
+     46,
+     49,
+     48,
+-    50,
+     51,
++    50,
+     52,
+     53,
+     54,
+@@ -292,18 +298,18 @@ const uint32_t RTGL1::ShFramebuffers_BindingsSwapped[] =
+     61,
+     62,
+     63,
+-    65,
+     64,
+-    66,
++    65,
+     67,
++    66,
+     68,
+     69,
++    70,
++    71,
+ };
+ 
+ const uint32_t RTGL1::ShFramebuffers_Sampler_Bindings[] = 
+ {
+-    70,
+-    71,
+     72,
+     73,
+     74,
+@@ -372,13 +378,15 @@ const uint32_t RTGL1::ShFramebuffers_Sampler_Bindings[] =
+     137,
+     138,
+     139,
++    140,
++    141,
++    142,
++    143,
+ };
+ 
+ const uint32_t RTGL1::ShFramebuffers_Sampler_BindingsSwapped[] = 
+ {
+-    70,
+     72,
+-    71,
+     74,
+     73,
+     76,
+@@ -387,19 +395,19 @@ const uint32_t RTGL1::ShFramebuffers_Sampler_BindingsSwapped[] =
+     77,
+     80,
+     79,
+-    81,
+     82,
++    81,
+     83,
+     84,
+     85,
+     86,
+     87,
+-    89,
+     88,
++    89,
+     91,
+     90,
+-    92,
+     93,
++    92,
+     94,
+     95,
+     96,
+@@ -407,29 +415,29 @@ const uint32_t RTGL1::ShFramebuffers_Sampler_BindingsSwapped[] =
+     98,
+     99,
+     100,
+-    102,
+     101,
+-    104,
++    102,
+     103,
++    104,
+     106,
+     105,
+-    107,
+     108,
++    107,
++    110,
+     109,
+     111,
+-    110,
+     112,
+     113,
+     115,
+     114,
+-    117,
+     116,
++    117,
+     119,
+     118,
+-    120,
+     121,
+-    122,
++    120,
+     123,
++    122,
+     124,
+     125,
+     126,
+@@ -440,12 +448,16 @@ const uint32_t RTGL1::ShFramebuffers_Sampler_BindingsSwapped[] =
+     131,
+     132,
+     133,
+-    135,
+     134,
++    135,
+     136,
+     137,
+-    138,
+     139,
++    138,
++    140,
++    141,
++    142,
++    143,
+ };
+ 
+ const char *const RTGL1::ShFramebuffers_DebugNames[] = 
+@@ -477,6 +489,8 @@ const char *const RTGL1::ShFramebuffers_DebugNames[] =
+     "Framebuf Throughput",
+     "Framebuf PreFinal",
+     "Framebuf Final",
++    "Framebuf RasterGammaOriginal",
++    "Framebuf DepthRaster",
+     "Framebuf UpscaledPing",
+     "Framebuf UpscaledPong",
+     "Framebuf DepthDlss",
+diff --git a/Source/Generated/ShaderCommonCFramebuf.h b/Source/Generated/ShaderCommonCFramebuf.h
+index 5f19f20a28a31ed2164408c2fe086c1d521f7c55..4cd96ce3f7887dc522f0700d80ae0ed09d94491d 100644
+--- a/Source/Generated/ShaderCommonCFramebuf.h
++++ b/Source/Generated/ShaderCommonCFramebuf.h
+@@ -38,49 +38,51 @@ enum FramebufferImageIndex
+     FB_IMAGE_INDEX_THROUGHPUT = 24,
+     FB_IMAGE_INDEX_PRE_FINAL = 25,
+     FB_IMAGE_INDEX_FINAL = 26,
+-    FB_IMAGE_INDEX_UPSCALED_PING = 27,
+-    FB_IMAGE_INDEX_UPSCALED_PONG = 28,
+-    FB_IMAGE_INDEX_DEPTH_DLSS = 29,
+-    FB_IMAGE_INDEX_MOTION_DLSS = 30,
+-    FB_IMAGE_INDEX_ACCUM_HISTORY_LENGTH = 31,
+-    FB_IMAGE_INDEX_ACCUM_HISTORY_LENGTH_PREV = 32,
+-    FB_IMAGE_INDEX_DIFF_ACCUM_COLOR = 33,
+-    FB_IMAGE_INDEX_DIFF_ACCUM_COLOR_PREV = 34,
+-    FB_IMAGE_INDEX_DIFF_ACCUM_MOMENTS = 35,
+-    FB_IMAGE_INDEX_DIFF_ACCUM_MOMENTS_PREV = 36,
+-    FB_IMAGE_INDEX_DIFF_COLOR_HISTORY = 37,
+-    FB_IMAGE_INDEX_DIFF_PING_COLOR_AND_VARIANCE = 38,
+-    FB_IMAGE_INDEX_DIFF_PONG_COLOR_AND_VARIANCE = 39,
+-    FB_IMAGE_INDEX_SPEC_ACCUM_COLOR = 40,
+-    FB_IMAGE_INDEX_SPEC_ACCUM_COLOR_PREV = 41,
+-    FB_IMAGE_INDEX_SPEC_PING_COLOR = 42,
+-    FB_IMAGE_INDEX_SPEC_PONG_COLOR = 43,
+-    FB_IMAGE_INDEX_INDIR_ACCUM_S_H_R = 44,
+-    FB_IMAGE_INDEX_INDIR_ACCUM_S_H_R_PREV = 45,
+-    FB_IMAGE_INDEX_INDIR_ACCUM_S_H_G = 46,
+-    FB_IMAGE_INDEX_INDIR_ACCUM_S_H_G_PREV = 47,
+-    FB_IMAGE_INDEX_INDIR_ACCUM_S_H_B = 48,
+-    FB_IMAGE_INDEX_INDIR_ACCUM_S_H_B_PREV = 49,
+-    FB_IMAGE_INDEX_INDIR_PING_S_H_R = 50,
+-    FB_IMAGE_INDEX_INDIR_PING_S_H_G = 51,
+-    FB_IMAGE_INDEX_INDIR_PING_S_H_B = 52,
+-    FB_IMAGE_INDEX_INDIR_PONG_S_H_R = 53,
+-    FB_IMAGE_INDEX_INDIR_PONG_S_H_G = 54,
+-    FB_IMAGE_INDEX_INDIR_PONG_S_H_B = 55,
+-    FB_IMAGE_INDEX_ATROUS_FILTERED_VARIANCE = 56,
+-    FB_IMAGE_INDEX_BLOOM_MIP1 = 57,
+-    FB_IMAGE_INDEX_BLOOM_MIP2 = 58,
+-    FB_IMAGE_INDEX_BLOOM_MIP3 = 59,
+-    FB_IMAGE_INDEX_BLOOM_MIP4 = 60,
+-    FB_IMAGE_INDEX_BLOOM_MIP5 = 61,
+-    FB_IMAGE_INDEX_BLOOM_RESULT = 62,
+-    FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE = 63,
+-    FB_IMAGE_INDEX_GRADIENT_SAMPLES = 64,
+-    FB_IMAGE_INDEX_GRADIENT_SAMPLES_PREV = 65,
+-    FB_IMAGE_INDEX_DIFF_AND_SPEC_PING_GRADIENT = 66,
+-    FB_IMAGE_INDEX_DIFF_AND_SPEC_PONG_GRADIENT = 67,
+-    FB_IMAGE_INDEX_INDIR_PING_GRADIENT = 68,
+-    FB_IMAGE_INDEX_INDIR_PONG_GRADIENT = 69,
++    FB_IMAGE_INDEX_RASTER_GAMMA_ORIGINAL = 27,
++    FB_IMAGE_INDEX_DEPTH_RASTER = 28,
++    FB_IMAGE_INDEX_UPSCALED_PING = 29,
++    FB_IMAGE_INDEX_UPSCALED_PONG = 30,
++    FB_IMAGE_INDEX_DEPTH_DLSS = 31,
++    FB_IMAGE_INDEX_MOTION_DLSS = 32,
++    FB_IMAGE_INDEX_ACCUM_HISTORY_LENGTH = 33,
++    FB_IMAGE_INDEX_ACCUM_HISTORY_LENGTH_PREV = 34,
++    FB_IMAGE_INDEX_DIFF_ACCUM_COLOR = 35,
++    FB_IMAGE_INDEX_DIFF_ACCUM_COLOR_PREV = 36,
++    FB_IMAGE_INDEX_DIFF_ACCUM_MOMENTS = 37,
++    FB_IMAGE_INDEX_DIFF_ACCUM_MOMENTS_PREV = 38,
++    FB_IMAGE_INDEX_DIFF_COLOR_HISTORY = 39,
++    FB_IMAGE_INDEX_DIFF_PING_COLOR_AND_VARIANCE = 40,
++    FB_IMAGE_INDEX_DIFF_PONG_COLOR_AND_VARIANCE = 41,
++    FB_IMAGE_INDEX_SPEC_ACCUM_COLOR = 42,
++    FB_IMAGE_INDEX_SPEC_ACCUM_COLOR_PREV = 43,
++    FB_IMAGE_INDEX_SPEC_PING_COLOR = 44,
++    FB_IMAGE_INDEX_SPEC_PONG_COLOR = 45,
++    FB_IMAGE_INDEX_INDIR_ACCUM_S_H_R = 46,
++    FB_IMAGE_INDEX_INDIR_ACCUM_S_H_R_PREV = 47,
++    FB_IMAGE_INDEX_INDIR_ACCUM_S_H_G = 48,
++    FB_IMAGE_INDEX_INDIR_ACCUM_S_H_G_PREV = 49,
++    FB_IMAGE_INDEX_INDIR_ACCUM_S_H_B = 50,
++    FB_IMAGE_INDEX_INDIR_ACCUM_S_H_B_PREV = 51,
++    FB_IMAGE_INDEX_INDIR_PING_S_H_R = 52,
++    FB_IMAGE_INDEX_INDIR_PING_S_H_G = 53,
++    FB_IMAGE_INDEX_INDIR_PING_S_H_B = 54,
++    FB_IMAGE_INDEX_INDIR_PONG_S_H_R = 55,
++    FB_IMAGE_INDEX_INDIR_PONG_S_H_G = 56,
++    FB_IMAGE_INDEX_INDIR_PONG_S_H_B = 57,
++    FB_IMAGE_INDEX_ATROUS_FILTERED_VARIANCE = 58,
++    FB_IMAGE_INDEX_BLOOM_MIP1 = 59,
++    FB_IMAGE_INDEX_BLOOM_MIP2 = 60,
++    FB_IMAGE_INDEX_BLOOM_MIP3 = 61,
++    FB_IMAGE_INDEX_BLOOM_MIP4 = 62,
++    FB_IMAGE_INDEX_BLOOM_MIP5 = 63,
++    FB_IMAGE_INDEX_BLOOM_RESULT = 64,
++    FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE = 65,
++    FB_IMAGE_INDEX_GRADIENT_SAMPLES = 66,
++    FB_IMAGE_INDEX_GRADIENT_SAMPLES_PREV = 67,
++    FB_IMAGE_INDEX_DIFF_AND_SPEC_PING_GRADIENT = 68,
++    FB_IMAGE_INDEX_DIFF_AND_SPEC_PONG_GRADIENT = 69,
++    FB_IMAGE_INDEX_INDIR_PING_GRADIENT = 70,
++    FB_IMAGE_INDEX_INDIR_PONG_GRADIENT = 71,
+ };
+ 
+ enum FramebufferImageFlagBits
+diff --git a/Source/Generated/ShaderCommonGLSL.h b/Source/Generated/ShaderCommonGLSL.h
+index 76b3abc55781a46ea25a416e6f26bdde44cdc206..fa490c5e19f2b9fd1656f02eaad4e34073e91a6b 100644
+--- a/Source/Generated/ShaderCommonGLSL.h
++++ b/Source/Generated/ShaderCommonGLSL.h
+@@ -384,49 +384,51 @@ struct ShDecalInstance
+ #define FB_IMAGE_INDEX_THROUGHPUT 24
+ #define FB_IMAGE_INDEX_PRE_FINAL 25
+ #define FB_IMAGE_INDEX_FINAL 26
+-#define FB_IMAGE_INDEX_UPSCALED_PING 27
+-#define FB_IMAGE_INDEX_UPSCALED_PONG 28
+-#define FB_IMAGE_INDEX_DEPTH_DLSS 29
+-#define FB_IMAGE_INDEX_MOTION_DLSS 30
+-#define FB_IMAGE_INDEX_ACCUM_HISTORY_LENGTH 31
+-#define FB_IMAGE_INDEX_ACCUM_HISTORY_LENGTH_PREV 32
+-#define FB_IMAGE_INDEX_DIFF_ACCUM_COLOR 33
+-#define FB_IMAGE_INDEX_DIFF_ACCUM_COLOR_PREV 34
+-#define FB_IMAGE_INDEX_DIFF_ACCUM_MOMENTS 35
+-#define FB_IMAGE_INDEX_DIFF_ACCUM_MOMENTS_PREV 36
+-#define FB_IMAGE_INDEX_DIFF_COLOR_HISTORY 37
+-#define FB_IMAGE_INDEX_DIFF_PING_COLOR_AND_VARIANCE 38
+-#define FB_IMAGE_INDEX_DIFF_PONG_COLOR_AND_VARIANCE 39
+-#define FB_IMAGE_INDEX_SPEC_ACCUM_COLOR 40
+-#define FB_IMAGE_INDEX_SPEC_ACCUM_COLOR_PREV 41
+-#define FB_IMAGE_INDEX_SPEC_PING_COLOR 42
+-#define FB_IMAGE_INDEX_SPEC_PONG_COLOR 43
+-#define FB_IMAGE_INDEX_INDIR_ACCUM_S_H_R 44
+-#define FB_IMAGE_INDEX_INDIR_ACCUM_S_H_R_PREV 45
+-#define FB_IMAGE_INDEX_INDIR_ACCUM_S_H_G 46
+-#define FB_IMAGE_INDEX_INDIR_ACCUM_S_H_G_PREV 47
+-#define FB_IMAGE_INDEX_INDIR_ACCUM_S_H_B 48
+-#define FB_IMAGE_INDEX_INDIR_ACCUM_S_H_B_PREV 49
+-#define FB_IMAGE_INDEX_INDIR_PING_S_H_R 50
+-#define FB_IMAGE_INDEX_INDIR_PING_S_H_G 51
+-#define FB_IMAGE_INDEX_INDIR_PING_S_H_B 52
+-#define FB_IMAGE_INDEX_INDIR_PONG_S_H_R 53
+-#define FB_IMAGE_INDEX_INDIR_PONG_S_H_G 54
+-#define FB_IMAGE_INDEX_INDIR_PONG_S_H_B 55
+-#define FB_IMAGE_INDEX_ATROUS_FILTERED_VARIANCE 56
+-#define FB_IMAGE_INDEX_BLOOM_MIP1 57
+-#define FB_IMAGE_INDEX_BLOOM_MIP2 58
+-#define FB_IMAGE_INDEX_BLOOM_MIP3 59
+-#define FB_IMAGE_INDEX_BLOOM_MIP4 60
+-#define FB_IMAGE_INDEX_BLOOM_MIP5 61
+-#define FB_IMAGE_INDEX_BLOOM_RESULT 62
+-#define FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE 63
+-#define FB_IMAGE_INDEX_GRADIENT_SAMPLES 64
+-#define FB_IMAGE_INDEX_GRADIENT_SAMPLES_PREV 65
+-#define FB_IMAGE_INDEX_DIFF_AND_SPEC_PING_GRADIENT 66
+-#define FB_IMAGE_INDEX_DIFF_AND_SPEC_PONG_GRADIENT 67
+-#define FB_IMAGE_INDEX_INDIR_PING_GRADIENT 68
+-#define FB_IMAGE_INDEX_INDIR_PONG_GRADIENT 69
++#define FB_IMAGE_INDEX_RASTER_GAMMA_ORIGINAL 27
++#define FB_IMAGE_INDEX_DEPTH_RASTER 28
++#define FB_IMAGE_INDEX_UPSCALED_PING 29
++#define FB_IMAGE_INDEX_UPSCALED_PONG 30
++#define FB_IMAGE_INDEX_DEPTH_DLSS 31
++#define FB_IMAGE_INDEX_MOTION_DLSS 32
++#define FB_IMAGE_INDEX_ACCUM_HISTORY_LENGTH 33
++#define FB_IMAGE_INDEX_ACCUM_HISTORY_LENGTH_PREV 34
++#define FB_IMAGE_INDEX_DIFF_ACCUM_COLOR 35
++#define FB_IMAGE_INDEX_DIFF_ACCUM_COLOR_PREV 36
++#define FB_IMAGE_INDEX_DIFF_ACCUM_MOMENTS 37
++#define FB_IMAGE_INDEX_DIFF_ACCUM_MOMENTS_PREV 38
++#define FB_IMAGE_INDEX_DIFF_COLOR_HISTORY 39
++#define FB_IMAGE_INDEX_DIFF_PING_COLOR_AND_VARIANCE 40
++#define FB_IMAGE_INDEX_DIFF_PONG_COLOR_AND_VARIANCE 41
++#define FB_IMAGE_INDEX_SPEC_ACCUM_COLOR 42
++#define FB_IMAGE_INDEX_SPEC_ACCUM_COLOR_PREV 43
++#define FB_IMAGE_INDEX_SPEC_PING_COLOR 44
++#define FB_IMAGE_INDEX_SPEC_PONG_COLOR 45
++#define FB_IMAGE_INDEX_INDIR_ACCUM_S_H_R 46
++#define FB_IMAGE_INDEX_INDIR_ACCUM_S_H_R_PREV 47
++#define FB_IMAGE_INDEX_INDIR_ACCUM_S_H_G 48
++#define FB_IMAGE_INDEX_INDIR_ACCUM_S_H_G_PREV 49
++#define FB_IMAGE_INDEX_INDIR_ACCUM_S_H_B 50
++#define FB_IMAGE_INDEX_INDIR_ACCUM_S_H_B_PREV 51
++#define FB_IMAGE_INDEX_INDIR_PING_S_H_R 52
++#define FB_IMAGE_INDEX_INDIR_PING_S_H_G 53
++#define FB_IMAGE_INDEX_INDIR_PING_S_H_B 54
++#define FB_IMAGE_INDEX_INDIR_PONG_S_H_R 55
++#define FB_IMAGE_INDEX_INDIR_PONG_S_H_G 56
++#define FB_IMAGE_INDEX_INDIR_PONG_S_H_B 57
++#define FB_IMAGE_INDEX_ATROUS_FILTERED_VARIANCE 58
++#define FB_IMAGE_INDEX_BLOOM_MIP1 59
++#define FB_IMAGE_INDEX_BLOOM_MIP2 60
++#define FB_IMAGE_INDEX_BLOOM_MIP3 61
++#define FB_IMAGE_INDEX_BLOOM_MIP4 62
++#define FB_IMAGE_INDEX_BLOOM_MIP5 63
++#define FB_IMAGE_INDEX_BLOOM_RESULT 64
++#define FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE 65
++#define FB_IMAGE_INDEX_GRADIENT_SAMPLES 66
++#define FB_IMAGE_INDEX_GRADIENT_SAMPLES_PREV 67
++#define FB_IMAGE_INDEX_DIFF_AND_SPEC_PING_GRADIENT 68
++#define FB_IMAGE_INDEX_DIFF_AND_SPEC_PONG_GRADIENT 69
++#define FB_IMAGE_INDEX_INDIR_PING_GRADIENT 70
++#define FB_IMAGE_INDEX_INDIR_PONG_GRADIENT 71
+ 
+ // framebuffers
+ #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
+@@ -460,133 +462,137 @@ layout(set = DESC_SET_FRAMEBUFFERS, binding = 25, r11f_g11f_b10f) uniform image2
+ #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
+ layout(set = DESC_SET_FRAMEBUFFERS, binding = 26, r11f_g11f_b10f) uniform image2D framebufFinal;
+ #endif
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 27, r11f_g11f_b10f) uniform image2D framebufRasterGammaOriginal;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 28, r32f) uniform image2D framebufDepthRaster;
+ #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 27, r11f_g11f_b10f) uniform image2D framebufUpscaledPing;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 29, r11f_g11f_b10f) uniform image2D framebufUpscaledPing;
+ #endif
+ #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 28, r11f_g11f_b10f) uniform image2D framebufUpscaledPong;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 30, r11f_g11f_b10f) uniform image2D framebufUpscaledPong;
+ #endif
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 29, r32f) uniform image2D framebufDepthDlss;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 30, rg16f) uniform image2D framebufMotionDlss;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 31, r11f_g11f_b10f) uniform image2D framebufAccumHistoryLength;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 32, r11f_g11f_b10f) uniform image2D framebufAccumHistoryLength_Prev;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 33, r32ui) uniform uimage2D framebufDiffAccumColor;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 34, r32ui) uniform uimage2D framebufDiffAccumColor_Prev;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 35, rg16f) uniform image2D framebufDiffAccumMoments;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 36, rg16f) uniform image2D framebufDiffAccumMoments_Prev;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 37, rgba16f) uniform image2D framebufDiffColorHistory;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 38, rgba16f) uniform image2D framebufDiffPingColorAndVariance;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 39, rgba16f) uniform image2D framebufDiffPongColorAndVariance;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 40, r32ui) uniform uimage2D framebufSpecAccumColor;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 41, r32ui) uniform uimage2D framebufSpecAccumColor_Prev;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 42, r32ui) uniform uimage2D framebufSpecPingColor;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 43, r32ui) uniform uimage2D framebufSpecPongColor;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 44, rgba16f) uniform image2D framebufIndirAccumSH_R;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 45, rgba16f) uniform image2D framebufIndirAccumSH_R_Prev;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 46, rgba16f) uniform image2D framebufIndirAccumSH_G;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 47, rgba16f) uniform image2D framebufIndirAccumSH_G_Prev;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 48, rgba16f) uniform image2D framebufIndirAccumSH_B;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 49, rgba16f) uniform image2D framebufIndirAccumSH_B_Prev;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 50, rgba16f) uniform image2D framebufIndirPingSH_R;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 51, rgba16f) uniform image2D framebufIndirPingSH_G;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 52, rgba16f) uniform image2D framebufIndirPingSH_B;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 53, rgba16f) uniform image2D framebufIndirPongSH_R;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 54, rgba16f) uniform image2D framebufIndirPongSH_G;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 55, rgba16f) uniform image2D framebufIndirPongSH_B;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 56, r16f) uniform image2D framebufAtrousFilteredVariance;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 57, r11f_g11f_b10f) uniform image2D framebufBloom_Mip1;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 58, r11f_g11f_b10f) uniform image2D framebufBloom_Mip2;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 59, r11f_g11f_b10f) uniform image2D framebufBloom_Mip3;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 60, r11f_g11f_b10f) uniform image2D framebufBloom_Mip4;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 61, r11f_g11f_b10f) uniform image2D framebufBloom_Mip5;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 62, r11f_g11f_b10f) uniform image2D framebufBloom_Result;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 63, r11f_g11f_b10f) uniform image2D framebufWipeEffectSource;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 64, rgba32ui) uniform uimage2D framebufGradientSamples;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 65, rgba32ui) uniform uimage2D framebufGradientSamples_Prev;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 66, rgba16f) uniform image2D framebufDiffAndSpecPingGradient;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 67, rgba16f) uniform image2D framebufDiffAndSpecPongGradient;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 68, r16f) uniform image2D framebufIndirPingGradient;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 69, r16f) uniform image2D framebufIndirPongGradient;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 31, r32f) uniform image2D framebufDepthDlss;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 32, rg16f) uniform image2D framebufMotionDlss;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 33, r11f_g11f_b10f) uniform image2D framebufAccumHistoryLength;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 34, r11f_g11f_b10f) uniform image2D framebufAccumHistoryLength_Prev;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 35, r32ui) uniform uimage2D framebufDiffAccumColor;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 36, r32ui) uniform uimage2D framebufDiffAccumColor_Prev;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 37, rg16f) uniform image2D framebufDiffAccumMoments;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 38, rg16f) uniform image2D framebufDiffAccumMoments_Prev;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 39, rgba16f) uniform image2D framebufDiffColorHistory;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 40, rgba16f) uniform image2D framebufDiffPingColorAndVariance;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 41, rgba16f) uniform image2D framebufDiffPongColorAndVariance;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 42, r32ui) uniform uimage2D framebufSpecAccumColor;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 43, r32ui) uniform uimage2D framebufSpecAccumColor_Prev;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 44, r32ui) uniform uimage2D framebufSpecPingColor;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 45, r32ui) uniform uimage2D framebufSpecPongColor;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 46, rgba16f) uniform image2D framebufIndirAccumSH_R;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 47, rgba16f) uniform image2D framebufIndirAccumSH_R_Prev;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 48, rgba16f) uniform image2D framebufIndirAccumSH_G;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 49, rgba16f) uniform image2D framebufIndirAccumSH_G_Prev;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 50, rgba16f) uniform image2D framebufIndirAccumSH_B;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 51, rgba16f) uniform image2D framebufIndirAccumSH_B_Prev;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 52, rgba16f) uniform image2D framebufIndirPingSH_R;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 53, rgba16f) uniform image2D framebufIndirPingSH_G;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 54, rgba16f) uniform image2D framebufIndirPingSH_B;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 55, rgba16f) uniform image2D framebufIndirPongSH_R;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 56, rgba16f) uniform image2D framebufIndirPongSH_G;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 57, rgba16f) uniform image2D framebufIndirPongSH_B;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 58, r16f) uniform image2D framebufAtrousFilteredVariance;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 59, r11f_g11f_b10f) uniform image2D framebufBloom_Mip1;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 60, r11f_g11f_b10f) uniform image2D framebufBloom_Mip2;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 61, r11f_g11f_b10f) uniform image2D framebufBloom_Mip3;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 62, r11f_g11f_b10f) uniform image2D framebufBloom_Mip4;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 63, r11f_g11f_b10f) uniform image2D framebufBloom_Mip5;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 64, r11f_g11f_b10f) uniform image2D framebufBloom_Result;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 65, r11f_g11f_b10f) uniform image2D framebufWipeEffectSource;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 66, rgba32ui) uniform uimage2D framebufGradientSamples;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 67, rgba32ui) uniform uimage2D framebufGradientSamples_Prev;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 68, rgba16f) uniform image2D framebufDiffAndSpecPingGradient;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 69, rgba16f) uniform image2D framebufDiffAndSpecPongGradient;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 70, r16f) uniform image2D framebufIndirPingGradient;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 71, r16f) uniform image2D framebufIndirPongGradient;
+ 
+ // samplers
+ #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 70) uniform sampler2D framebufAlbedo_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 72) uniform sampler2D framebufAlbedo_Sampler;
+ #endif
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 71) uniform usampler2D framebufNormal_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 72) uniform usampler2D framebufNormal_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 73) uniform usampler2D framebufNormalGeometry_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 74) uniform usampler2D framebufNormalGeometry_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 75) uniform sampler2D framebufMetallicRoughness_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 76) uniform sampler2D framebufMetallicRoughness_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 77) uniform sampler2D framebufDepth_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 78) uniform sampler2D framebufDepth_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 79) uniform usampler2D framebufRandomSeed_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 80) uniform usampler2D framebufRandomSeed_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 81) uniform sampler2D framebufMotion_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 82) uniform usampler2D framebufUnfilteredDirect_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 83) uniform usampler2D framebufUnfilteredSpecular_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 84) uniform sampler2D framebufUnfilteredIndirectSH_R_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 85) uniform sampler2D framebufUnfilteredIndirectSH_G_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 86) uniform sampler2D framebufUnfilteredIndirectSH_B_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 87) uniform sampler2D framebufSurfacePosition_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 88) uniform sampler2D framebufVisibilityBuffer_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 89) uniform sampler2D framebufVisibilityBuffer_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 90) uniform usampler2D framebufSectorIndex_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 91) uniform usampler2D framebufSectorIndex_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 92) uniform sampler2D framebufViewDirection_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 93) uniform usampler2D framebufPrimaryToReflRefr_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 94) uniform sampler2D framebufThroughput_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 95) uniform sampler2D framebufPreFinal_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 73) uniform usampler2D framebufNormal_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 74) uniform usampler2D framebufNormal_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 75) uniform usampler2D framebufNormalGeometry_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 76) uniform usampler2D framebufNormalGeometry_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 77) uniform sampler2D framebufMetallicRoughness_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 78) uniform sampler2D framebufMetallicRoughness_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 79) uniform sampler2D framebufDepth_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 80) uniform sampler2D framebufDepth_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 81) uniform usampler2D framebufRandomSeed_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 82) uniform usampler2D framebufRandomSeed_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 83) uniform sampler2D framebufMotion_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 84) uniform usampler2D framebufUnfilteredDirect_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 85) uniform usampler2D framebufUnfilteredSpecular_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 86) uniform sampler2D framebufUnfilteredIndirectSH_R_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 87) uniform sampler2D framebufUnfilteredIndirectSH_G_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 88) uniform sampler2D framebufUnfilteredIndirectSH_B_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 89) uniform sampler2D framebufSurfacePosition_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 90) uniform sampler2D framebufVisibilityBuffer_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 91) uniform sampler2D framebufVisibilityBuffer_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 92) uniform usampler2D framebufSectorIndex_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 93) uniform usampler2D framebufSectorIndex_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 94) uniform sampler2D framebufViewDirection_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 95) uniform usampler2D framebufPrimaryToReflRefr_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 96) uniform sampler2D framebufThroughput_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 97) uniform sampler2D framebufPreFinal_Sampler;
+ #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 96) uniform sampler2D framebufFinal_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 98) uniform sampler2D framebufFinal_Sampler;
+ #endif
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 99) uniform sampler2D framebufRasterGammaOriginal_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 100) uniform sampler2D framebufDepthRaster_Sampler;
+ #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 97) uniform sampler2D framebufUpscaledPing_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 101) uniform sampler2D framebufUpscaledPing_Sampler;
+ #endif
+ #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 98) uniform sampler2D framebufUpscaledPong_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 102) uniform sampler2D framebufUpscaledPong_Sampler;
+ #endif
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 99) uniform sampler2D framebufDepthDlss_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 100) uniform sampler2D framebufMotionDlss_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 101) uniform sampler2D framebufAccumHistoryLength_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 102) uniform sampler2D framebufAccumHistoryLength_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 103) uniform usampler2D framebufDiffAccumColor_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 104) uniform usampler2D framebufDiffAccumColor_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 105) uniform sampler2D framebufDiffAccumMoments_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 106) uniform sampler2D framebufDiffAccumMoments_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 107) uniform sampler2D framebufDiffColorHistory_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 108) uniform sampler2D framebufDiffPingColorAndVariance_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 109) uniform sampler2D framebufDiffPongColorAndVariance_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 110) uniform usampler2D framebufSpecAccumColor_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 111) uniform usampler2D framebufSpecAccumColor_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 112) uniform usampler2D framebufSpecPingColor_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 113) uniform usampler2D framebufSpecPongColor_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 114) uniform sampler2D framebufIndirAccumSH_R_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 115) uniform sampler2D framebufIndirAccumSH_R_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 116) uniform sampler2D framebufIndirAccumSH_G_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 117) uniform sampler2D framebufIndirAccumSH_G_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 118) uniform sampler2D framebufIndirAccumSH_B_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 119) uniform sampler2D framebufIndirAccumSH_B_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 120) uniform sampler2D framebufIndirPingSH_R_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 121) uniform sampler2D framebufIndirPingSH_G_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 122) uniform sampler2D framebufIndirPingSH_B_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 123) uniform sampler2D framebufIndirPongSH_R_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 124) uniform sampler2D framebufIndirPongSH_G_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 125) uniform sampler2D framebufIndirPongSH_B_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 126) uniform sampler2D framebufAtrousFilteredVariance_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 127) uniform sampler2D framebufBloom_Mip1_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 128) uniform sampler2D framebufBloom_Mip2_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 129) uniform sampler2D framebufBloom_Mip3_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 130) uniform sampler2D framebufBloom_Mip4_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 131) uniform sampler2D framebufBloom_Mip5_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 132) uniform sampler2D framebufBloom_Result_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 133) uniform sampler2D framebufWipeEffectSource_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 134) uniform usampler2D framebufGradientSamples_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 135) uniform usampler2D framebufGradientSamples_Prev_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 136) uniform sampler2D framebufDiffAndSpecPingGradient_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 137) uniform sampler2D framebufDiffAndSpecPongGradient_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 138) uniform sampler2D framebufIndirPingGradient_Sampler;
+-layout(set = DESC_SET_FRAMEBUFFERS, binding = 139) uniform sampler2D framebufIndirPongGradient_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 103) uniform sampler2D framebufDepthDlss_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 104) uniform sampler2D framebufMotionDlss_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 105) uniform sampler2D framebufAccumHistoryLength_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 106) uniform sampler2D framebufAccumHistoryLength_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 107) uniform usampler2D framebufDiffAccumColor_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 108) uniform usampler2D framebufDiffAccumColor_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 109) uniform sampler2D framebufDiffAccumMoments_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 110) uniform sampler2D framebufDiffAccumMoments_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 111) uniform sampler2D framebufDiffColorHistory_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 112) uniform sampler2D framebufDiffPingColorAndVariance_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 113) uniform sampler2D framebufDiffPongColorAndVariance_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 114) uniform usampler2D framebufSpecAccumColor_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 115) uniform usampler2D framebufSpecAccumColor_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 116) uniform usampler2D framebufSpecPingColor_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 117) uniform usampler2D framebufSpecPongColor_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 118) uniform sampler2D framebufIndirAccumSH_R_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 119) uniform sampler2D framebufIndirAccumSH_R_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 120) uniform sampler2D framebufIndirAccumSH_G_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 121) uniform sampler2D framebufIndirAccumSH_G_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 122) uniform sampler2D framebufIndirAccumSH_B_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 123) uniform sampler2D framebufIndirAccumSH_B_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 124) uniform sampler2D framebufIndirPingSH_R_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 125) uniform sampler2D framebufIndirPingSH_G_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 126) uniform sampler2D framebufIndirPingSH_B_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 127) uniform sampler2D framebufIndirPongSH_R_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 128) uniform sampler2D framebufIndirPongSH_G_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 129) uniform sampler2D framebufIndirPongSH_B_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 130) uniform sampler2D framebufAtrousFilteredVariance_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 131) uniform sampler2D framebufBloom_Mip1_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 132) uniform sampler2D framebufBloom_Mip2_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 133) uniform sampler2D framebufBloom_Mip3_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 134) uniform sampler2D framebufBloom_Mip4_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 135) uniform sampler2D framebufBloom_Mip5_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 136) uniform sampler2D framebufBloom_Result_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 137) uniform sampler2D framebufWipeEffectSource_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 138) uniform usampler2D framebufGradientSamples_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 139) uniform usampler2D framebufGradientSamples_Prev_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 140) uniform sampler2D framebufDiffAndSpecPingGradient_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 141) uniform sampler2D framebufDiffAndSpecPongGradient_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 142) uniform sampler2D framebufIndirPingGradient_Sampler;
++layout(set = DESC_SET_FRAMEBUFFERS, binding = 143) uniform sampler2D framebufIndirPongGradient_Sampler;
+ 
+ // pack/unpack formats
+ void imageStoreUnfilteredDirect(const ivec2 pix, const vec3 unpacked) { imageStore(framebufUnfilteredDirect, pix, uvec4(encodeE5B9G9R9(unpacked))); }
+diff --git a/Source/RasterPass.cpp b/Source/RasterPass.cpp
+index 5010950e275822d1e9ba6f820d33f651ebeaddb5..8898ec1d7c5a0ee626862fce62e3e3d0039437bf 100644
+--- a/Source/RasterPass.cpp
++++ b/Source/RasterPass.cpp
+@@ -67,6 +67,9 @@ RTGL1::RasterPass::RasterPass(
+     rasterSkyPipelines= std::make_shared<RasterizerPipelines>(device, _pipelineLayout, rasterSkyRenderPass, _instanceInfo.rasterizedVertexColorGamma);
+     rasterSkyPipelines->SetShaders(_shaderManager.get(), VERT_SHADER, FRAG_SHADER);
+ 
++    rasterGammaPipelines = std::make_shared<RasterizerPipelines>(device, _pipelineLayout, rasterRenderPass, _instanceInfo.rasterizedVertexColorGamma, true);
++    rasterGammaPipelines->SetShaders(_shaderManager.get(), VERT_SHADER, FRAG_SHADER);
++
+     depthCopying = std::make_shared<DepthCopying>(device, DEPTH_FORMAT, _shaderManager, _storageFramebuffers);
+ }
+ 
+@@ -80,14 +83,15 @@ RTGL1::RasterPass::~RasterPass()
+ void RTGL1::RasterPass::PrepareForFinal(
+     VkCommandBuffer cmd, uint32_t frameIndex,
+     const std::shared_ptr<Framebuffers> &storageFramebuffers, 
+-    bool werePrimaryTraced)
++    bool werePrimaryTraced,
++    bool depthBehindRefraction)
+ {
+     assert(rasterWidth > 0 && rasterHeight > 0);
+ 
+     // firstly, copy data from storage buffer to depth buffer,
+     // and only after getting correct depth buffer, draw the geometry
+     // if no primary rays were traced, just clear depth buffer without copying
+-    depthCopying->Process(cmd, frameIndex, storageFramebuffers, rasterWidth, rasterHeight, !werePrimaryTraced);
++    depthCopying->Process(cmd, frameIndex, storageFramebuffers, rasterWidth, rasterHeight, !werePrimaryTraced, depthBehindRefraction);
+ }
+ 
+ void RTGL1::RasterPass::CreateFramebuffers(uint32_t renderWidth, uint32_t renderHeight,
+@@ -186,6 +190,11 @@ const std::shared_ptr<RTGL1::RasterizerPipelines> &RTGL1::RasterPass::GetRasterP
+     return rasterPipelines;
+ }
+ 
++const std::shared_ptr<RTGL1::RasterizerPipelines> &RTGL1::RasterPass::GetRasterGammaPipelines() const
++{
++    return rasterGammaPipelines;
++}
++
+ const std::shared_ptr<RTGL1::RasterizerPipelines> &RTGL1::RasterPass::GetSkyRasterPipelines() const
+ {
+     return rasterSkyPipelines;
+@@ -215,9 +224,11 @@ void RTGL1::RasterPass::OnShaderReload(const ShaderManager *shaderManager)
+ {
+     rasterPipelines->Clear();
+     rasterSkyPipelines->Clear();
++    rasterGammaPipelines->Clear();
+ 
+     rasterPipelines->SetShaders(shaderManager, VERT_SHADER, FRAG_SHADER);
+     rasterSkyPipelines->SetShaders(shaderManager, VERT_SHADER, FRAG_SHADER);
++    rasterGammaPipelines->SetShaders(shaderManager, VERT_SHADER, FRAG_SHADER);
+ 
+     depthCopying->OnShaderReload(shaderManager);
+ }
+diff --git a/Source/RasterPass.h b/Source/RasterPass.h
+index c84552c74301e8246a368e8f3b956b861406eb20..8709876d5687d3bd80815912a82884e3e875f6c8 100644
+--- a/Source/RasterPass.h
++++ b/Source/RasterPass.h
+@@ -46,7 +46,8 @@ public:
+ 
+     void PrepareForFinal(VkCommandBuffer cmd, uint32_t frameIndex,
+                          const std::shared_ptr<Framebuffers> &storageFramebuffers,
+-                         bool werePrimaryTraced);
++                         bool werePrimaryTraced,
++                         bool depthBehindRefraction = false);
+ 
+     void CreateFramebuffers(uint32_t renderWidth, uint32_t renderHeight, 
+                             const std::shared_ptr<Framebuffers> &storageFramebuffers,
+@@ -59,6 +60,8 @@ public:
+     VkRenderPass GetRasterRenderPass() const;
+     VkRenderPass GetSkyRasterRenderPass() const;
+     const std::shared_ptr<RasterizerPipelines> &GetRasterPipelines() const;
++    // same as GetRasterPipelines, but the fragment shader writes gamma-encoded colour
++    const std::shared_ptr<RasterizerPipelines> &GetRasterGammaPipelines() const;
+     const std::shared_ptr<RasterizerPipelines> &GetSkyRasterPipelines() const;
+     uint32_t GetRasterWidth() const;
+     uint32_t GetRasterHeight() const;
+@@ -81,6 +84,7 @@ private:
+ 
+     std::shared_ptr<RasterizerPipelines> rasterPipelines;
+     std::shared_ptr<RasterizerPipelines> rasterSkyPipelines;
++    std::shared_ptr<RasterizerPipelines> rasterGammaPipelines;
+ 
+     uint32_t rasterWidth;
+     uint32_t rasterHeight;
+diff --git a/Source/Rasterizer.cpp b/Source/Rasterizer.cpp
+index 7787dfccfc4ef33db3e92bee775ee6d192b0d9c2..3d79afec81bc0246a3f2d3dc5b634a26570850a9 100644
+--- a/Source/Rasterizer.cpp
++++ b/Source/Rasterizer.cpp
+@@ -26,6 +26,7 @@
+ #include "Matrix.h"
+ #include "Utils.h"
+ #include "CmdLabel.h"
++#include "Generated/ShaderCommonC.h"
+ #include "RenderResolutionHelper.h"
+ 
+ 
+@@ -77,6 +78,9 @@ Rasterizer::Rasterizer(
+ :
+     device(_device),
+     commonPipelineLayout(VK_NULL_HANDLE),
++    rasterGammaPipelineLayout(VK_NULL_HANDLE),
++    rasterGammaPipeline(VK_NULL_HANDLE),
++    uniform(_uniform),
+     allocator(std::move(_allocator)),
+     cmdManager(std::move(_cmdManager)),
+     storageFramebuffers(std::move(_storageFramebuffers)),
+@@ -92,13 +96,92 @@ Rasterizer::Rasterizer(
+     renderCubemap = std::make_shared<RenderCubemap>(device, allocator, _shaderManager, _textureManager, _uniform, _samplerManager, cmdManager, _instanceInfo);
+ 
+     lensFlares = std::make_unique<LensFlares>(device, allocator, _shaderManager, rasterPass->GetRasterRenderPass(), _uniform, storageFramebuffers, _textureManager, _instanceInfo);
++
++    {
++        VkDescriptorSetLayout setLayouts[] =
++        {
++            storageFramebuffers->GetDescSetLayout(),
++            _uniform->GetDescSetLayout(),
++        };
++
++        VkPushConstantRange push = {};
++        push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++        push.offset = 0;
++        push.size = sizeof(uint32_t);
++
++        VkPipelineLayoutCreateInfo layoutInfo = {};
++        layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
++        layoutInfo.setLayoutCount = std::size(setLayouts);
++        layoutInfo.pSetLayouts = setLayouts;
++        layoutInfo.pushConstantRangeCount = 1;
++        layoutInfo.pPushConstantRanges = &push;
++
++        VkResult r = vkCreatePipelineLayout(device, &layoutInfo, nullptr, &rasterGammaPipelineLayout);
++        VK_CHECKERROR(r);
++
++        SET_DEBUG_NAME(device, rasterGammaPipelineLayout, VK_OBJECT_TYPE_PIPELINE_LAYOUT, "Raster gamma pipeline layout");
++    }
++
++    CreateRasterGammaPipeline(_shaderManager.get());
+ }
+ 
+ Rasterizer::~Rasterizer()
+ {
++    vkDestroyPipeline(device, rasterGammaPipeline, nullptr);
++    vkDestroyPipelineLayout(device, rasterGammaPipelineLayout, nullptr);
+     vkDestroyPipelineLayout(device, commonPipelineLayout, nullptr);
+ }
+ 
++void Rasterizer::CreateRasterGammaPipeline(const ShaderManager *shaderManager)
++{
++    if (rasterGammaPipeline != VK_NULL_HANDLE)
++    {
++        vkDestroyPipeline(device, rasterGammaPipeline, nullptr);
++        rasterGammaPipeline = VK_NULL_HANDLE;
++    }
++
++    VkComputePipelineCreateInfo plInfo = {};
++    plInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
++    plInfo.layout = rasterGammaPipelineLayout;
++    plInfo.stage = shaderManager->GetStageInfo("CRasterGamma");
++
++    VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &plInfo, nullptr, &rasterGammaPipeline);
++    VK_CHECKERROR(r);
++
++    SET_DEBUG_NAME(device, rasterGammaPipeline, VK_OBJECT_TYPE_PIPELINE, "Raster gamma pipeline");
++}
++
++void Rasterizer::DispatchRasterGamma(VkCommandBuffer cmd, uint32_t frameIndex, bool decode)
++{
++    CmdLabel label(cmd, decode ? "Raster gamma decode" : "Raster gamma encode");
++
++    typedef FramebufferImageIndex FI;
++    FI fs[] =
++    {
++        FI::FB_IMAGE_INDEX_FINAL,
++        FI::FB_IMAGE_INDEX_RASTER_GAMMA_ORIGINAL
++    };
++    storageFramebuffers->BarrierMultiple(cmd, frameIndex, fs);
++
++    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rasterGammaPipeline);
++
++    VkDescriptorSet sets[] =
++    {
++        storageFramebuffers->GetDescSet(frameIndex),
++        uniform->GetDescSet(frameIndex),
++    };
++    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rasterGammaPipelineLayout, 0, std::size(sets), sets, 0, nullptr);
++
++    uint32_t push = decode ? 1 : 0;
++    vkCmdPushConstants(cmd, rasterGammaPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
++
++    uint32_t wgCountX = Utils::GetWorkGroupCount(uniform->GetData()->renderWidth, COMPUTE_COMPOSE_GROUP_SIZE_X);
++    uint32_t wgCountY = Utils::GetWorkGroupCount(uniform->GetData()->renderHeight, COMPUTE_COMPOSE_GROUP_SIZE_Y);
++    vkCmdDispatch(cmd, wgCountX, wgCountY, 1);
++
++    storageFramebuffers->BarrierMultiple(cmd, frameIndex, fs);
++}
++
+ void Rasterizer::PrepareForFrame(uint32_t frameIndex, bool requestRasterizedSkyGeometryReuse)
+ {
+     collectorGeneral->Clear(frameIndex);
+@@ -201,8 +284,12 @@ void Rasterizer::DrawToFinalImage(VkCommandBuffer cmd, uint32_t frameIndex,
+                                   const std::shared_ptr<TextureManager> &textureManager, 
+                                   float *view, float *proj,
+                                   bool werePrimaryTraced,
+-                                  const RgDrawFrameLensFlareParams *pLensFlareParams)
++                                  const RgDrawFrameLensFlareParams *pLensFlareParams,
++                                  const RgDrawFrameRasterizedParams *pRasterizedParams)
+ {
++    const bool blendInGamma = pRasterizedParams != nullptr && pRasterizedParams->blendInGammaSpace;
++    const bool depthBehindRefraction = pRasterizedParams != nullptr && pRasterizedParams->depthBehindRefraction;
++
+     CmdLabel label(cmd, "Rasterized to final framebuf");
+ 
+ 
+@@ -221,7 +308,7 @@ void Rasterizer::DrawToFinalImage(VkCommandBuffer cmd, uint32_t frameIndex,
+ 
+ 
+     // copy depth buffer
+-    rasterPass->PrepareForFinal(cmd, frameIndex, storageFramebuffers, werePrimaryTraced);
++    rasterPass->PrepareForFinal(cmd, frameIndex, storageFramebuffers, werePrimaryTraced, depthBehindRefraction);
+ 
+ 
+     float defaultViewProj[16];
+@@ -245,7 +332,53 @@ void Rasterizer::DrawToFinalImage(VkCommandBuffer cmd, uint32_t frameIndex,
+         lensFlares.get()
+     };
+ 
+-    Draw(cmd, frameIndex, params);
++    if (!blendInGamma || collectorGeneral->GetRasterDrawInfos().empty())
++    {
++        Draw(cmd, frameIndex, params);
++        return;
++    }
++
++    // geometry: blended into the gamma-encoded final image
++    DispatchRasterGamma(cmd, frameIndex, false);
++    {
++        const DrawParams geomParams =
++        {
++            rasterPass->GetRasterGammaPipelines(),
++            collectorGeneral->GetRasterDrawInfos(),
++            rasterPass->GetRasterRenderPass(),
++            rasterPass->GetFramebuffer(frameIndex),
++            rasterPass->GetRasterWidth(),
++            rasterPass->GetRasterHeight(),
++            collectorGeneral->GetVertexBuffer(),
++            collectorGeneral->GetIndexBuffer(),
++            textureManager->GetDescSet(frameIndex),
++            defaultViewProj,
++            nullptr
++        };
++        Draw(cmd, frameIndex, geomParams);
++    }
++    storageFramebuffers->BarrierOne(cmd, frameIndex, FI::FB_IMAGE_INDEX_FINAL);
++    DispatchRasterGamma(cmd, frameIndex, true);
++
++    // lens flares: unchanged (linear)
++    {
++        static const std::vector<RasterizedDataCollector::DrawInfo> noInfos;
++        const DrawParams flareParams =
++        {
++            rasterPass->GetRasterPipelines(),
++            noInfos,
++            rasterPass->GetRasterRenderPass(),
++            rasterPass->GetFramebuffer(frameIndex),
++            rasterPass->GetRasterWidth(),
++            rasterPass->GetRasterHeight(),
++            collectorGeneral->GetVertexBuffer(),
++            collectorGeneral->GetIndexBuffer(),
++            textureManager->GetDescSet(frameIndex),
++            defaultViewProj,
++            lensFlares.get()
++        };
++        Draw(cmd, frameIndex, flareParams);
++    }
+ }
+ 
+ void Rasterizer::DrawToSwapchain(VkCommandBuffer cmd, uint32_t frameIndex, FramebufferImageIndex imageToDrawIn, const std::shared_ptr<TextureManager> &textureManager, float *view, float *proj)
+@@ -401,6 +534,7 @@ uint32_t Rasterizer::GetLensFlareCullingInputCount() const
+ 
+ void Rasterizer::OnShaderReload(const ShaderManager *shaderManager)
+ {
++    CreateRasterGammaPipeline(shaderManager);
+     rasterPass->OnShaderReload(shaderManager);
+     swapchainPass->OnShaderReload(shaderManager);
+     renderCubemap->OnShaderReload(shaderManager);
+diff --git a/Source/Rasterizer.h b/Source/Rasterizer.h
+index 549a3b252f45cb2437f7c97df98e8ffc1d3beec8..f566a1e8d8fe3df22f37b50b452c8c86f31c5f22 100644
+--- a/Source/Rasterizer.h
++++ b/Source/Rasterizer.h
+@@ -73,7 +73,8 @@ public:
+     void SubmitForFrame(VkCommandBuffer cmd, uint32_t frameIndex);
+     void DrawSkyToCubemap(VkCommandBuffer cmd, uint32_t frameIndex, const std::shared_ptr<TextureManager> &textureManager, const std::shared_ptr<GlobalUniform> &uniform);
+     void DrawSkyToAlbedo(VkCommandBuffer cmd, uint32_t frameIndex, const std::shared_ptr<TextureManager> &textureManager, float *view, const float skyViewerPos[3], float *proj, const RgFloat2D &jitter, const RenderResolutionHelper &renderResolution);
+-    void DrawToFinalImage(VkCommandBuffer cmd, uint32_t frameIndex, const std::shared_ptr<TextureManager> &textureManager, float *view, float *proj, bool werePrimaryTraced, const RgDrawFrameLensFlareParams *pLensFlareParams);
++    void DrawToFinalImage(VkCommandBuffer cmd, uint32_t frameIndex, const std::shared_ptr<TextureManager> &textureManager, float *view, float *proj, bool werePrimaryTraced, const RgDrawFrameLensFlareParams *pLensFlareParams,
++                          const RgDrawFrameRasterizedParams *pRasterizedParams = nullptr);
+     void DrawToSwapchain(VkCommandBuffer cmd, uint32_t frameIndex, FramebufferImageIndex imageToDrawIn, const std::shared_ptr<TextureManager> &textureManager, float *view, float *proj);
+     
+     void OnShaderReload(const ShaderManager *shaderManager) override;
+@@ -105,6 +106,10 @@ private:
+ 
+     void CreatePipelineLayout(VkDescriptorSetLayout texturesSetLayout);
+ 
++    // gamma-space blending of the rasterized geometry in the final image
++    void CreateRasterGammaPipeline(const ShaderManager *shaderManager);
++    void DispatchRasterGamma(VkCommandBuffer cmd, uint32_t frameIndex, bool decode);
++
+     // If info's viewport is not the same as current one, new VkViewport will be set.
+     void SetViewportIfNew(VkCommandBuffer cmd, const RasterizedDataCollector::DrawInfo &info,  
+                           const VkViewport &defaultViewport, VkViewport &curViewport);
+@@ -115,6 +120,9 @@ private:
+ private:
+     VkDevice device;
+     VkPipelineLayout commonPipelineLayout;
++    VkPipelineLayout rasterGammaPipelineLayout;
++    VkPipeline rasterGammaPipeline;
++    std::shared_ptr<const GlobalUniform> uniform;
+ 
+     std::shared_ptr<MemoryAllocator> allocator;
+     std::shared_ptr<CommandBufferManager> cmdManager;
+diff --git a/Source/RasterizerPipelines.cpp b/Source/RasterizerPipelines.cpp
+index cc7953d5a1e22fed10bd7d6a416781a76ba1f64a..c8b6aeb083248653e00b47582c2f7e6d974fed25 100644
+--- a/Source/RasterizerPipelines.cpp
++++ b/Source/RasterizerPipelines.cpp
+@@ -214,7 +214,8 @@ RTGL1::RasterizerPipelines::RasterizerPipelines(
+     VkDevice _device,
+     VkPipelineLayout _pipelineLayout, 
+     VkRenderPass _renderPass,
+-    bool _applyVertexColorGamma)
++    bool _applyVertexColorGamma,
++    bool _gammaEncodedOutput)
+ :
+     device(_device),
+     pipelineLayout(_pipelineLayout),
+@@ -222,7 +223,8 @@ RTGL1::RasterizerPipelines::RasterizerPipelines(
+     vertShaderStage{},
+     fragShaderStage{},
+     pipelineCache(VK_NULL_HANDLE),
+-    applyVertexColorGamma(_applyVertexColorGamma)
++    applyVertexColorGamma(_applyVertexColorGamma),
++    gammaEncodedOutput(_gammaEncodedOutput ? 1 : 0)
+ {
+     assert(TestFlags());
+ 
+@@ -317,16 +319,21 @@ VkPipeline RTGL1::RasterizerPipelines::CreatePipeline(RgRasterizedGeometryStateF
+     vertSpecInfo.dataSize = sizeof(applyVertexColorGamma);
+     vertSpecInfo.pData = &applyVertexColorGamma;
+ 
+-    VkSpecializationMapEntry fragMapEntry = {};
+-    fragMapEntry.constantID = 0;
+-    fragMapEntry.offset = 0;
+-    fragMapEntry.size = sizeof(uint32_t);
++    const uint32_t fragSpecData[] = { (uint32_t)alphaTest, gammaEncodedOutput };
++
++    VkSpecializationMapEntry fragMapEntries[2] = {};
++    fragMapEntries[0].constantID = 0;
++    fragMapEntries[0].offset = 0;
++    fragMapEntries[0].size = sizeof(uint32_t);
++    fragMapEntries[1].constantID = 1;
++    fragMapEntries[1].offset = sizeof(uint32_t);
++    fragMapEntries[1].size = sizeof(uint32_t);
+ 
+     VkSpecializationInfo fragSpecInfo = {};
+-    fragSpecInfo.mapEntryCount = 1;
+-    fragSpecInfo.pMapEntries = &fragMapEntry;
+-    fragSpecInfo.dataSize = sizeof(alphaTest);
+-    fragSpecInfo.pData = &alphaTest;
++    fragSpecInfo.mapEntryCount = 2;
++    fragSpecInfo.pMapEntries = fragMapEntries;
++    fragSpecInfo.dataSize = sizeof(fragSpecData);
++    fragSpecInfo.pData = fragSpecData;
+ 
+     VkPipelineShaderStageCreateInfo shaderStages[] =
+     {
+diff --git a/Source/RasterizerPipelines.h b/Source/RasterizerPipelines.h
+index a557c3c0385fcbbd2293fcd8871eb9f27d6fdbb4..5b513f1ffa9ed49ab699139d4262e0163a64b582 100644
+--- a/Source/RasterizerPipelines.h
++++ b/Source/RasterizerPipelines.h
+@@ -35,7 +35,8 @@ public:
+         VkDevice device,
+         VkPipelineLayout pipelineLayout, 
+         VkRenderPass renderPass,
+-        bool applyVertexColorGamma);
++        bool applyVertexColorGamma,
++        bool gammaEncodedOutput = false);
+ 
+     ~RasterizerPipelines();
+ 
+@@ -79,6 +80,8 @@ private:
+     } dynamicState;
+ 
+     uint32_t applyVertexColorGamma;
++
++    uint32_t gammaEncodedOutput;
+ };
+ 
+ }
+diff --git a/Source/ShaderManager.cpp b/Source/ShaderManager.cpp
+index 75ef3b278239aa62d07256c6b61ccb8274456cd9..a6f6c025520168b0f114b0f3bb5208e656f8a753 100644
+--- a/Source/ShaderManager.cpp
++++ b/Source/ShaderManager.cpp
+@@ -66,6 +66,7 @@ static ShaderModuleDefinition G_SHADERS[] =
+     {"CBloomUpsample",          "CmBloomUpsample.comp.spv"             },
+     {"CBloomApply",             "CmBloomApply.comp.spv"                },
+     {"CCheckerboard",           "CmCheckerboard.comp.spv"              },
++    {"CRasterGamma",            "CmRasterGamma.comp.spv"               },
+     {"CFsrEasu",                "CmFsrEasu.comp.spv"                   },
+     {"CFsrRcas",                "CmFsrRcas.comp.spv"                   },
+     {"CCas",                    "CmCas.comp.spv"                       },
+diff --git a/Source/Shaders/CmRasterGamma.comp b/Source/Shaders/CmRasterGamma.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2f66c8cd1293cdb787e42bf13bfd408deb4bbe4
+--- /dev/null
++++ b/Source/Shaders/CmRasterGamma.comp
+@@ -0,0 +1,74 @@
++// Copyright (c) 2026 SSTRE contributors
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++// Encodes the final image to gamma space before rasterized geometry is blended into it,
++// and decodes it afterwards. Pixels that the rasterized geometry did not change get
++// their original value back, so the round trip does not add quantization error there.
++
++#version 460
++
++#define DESC_SET_FRAMEBUFFERS 0
++#define DESC_SET_GLOBAL_UNIFORM 1
++#include "ShaderCommonGLSLFunc.h"
++
++layout(local_size_x = COMPUTE_COMPOSE_GROUP_SIZE_X, local_size_y = COMPUTE_COMPOSE_GROUP_SIZE_Y, local_size_z = 1) in;
++
++layout(push_constant) uniform RasterGamma_BT
++{
++    uint decode;
++} rasterGamma;
++
++#define RASTER_GAMMA 2.2
++
++void main()
++{
++    const ivec2 pix = ivec2(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y);
++
++    if (pix.x >= uint(globalUniform.renderWidth) || pix.y >= uint(globalUniform.renderHeight))
++    {
++        return;
++    }
++
++    if (rasterGamma.decode == 0)
++    {
++        const vec3 c = max(imageLoad(framebufFinal, pix).rgb, vec3(0.0));
++
++        imageStore(framebufRasterGammaOriginal, pix, vec4(c, 0.0));
++        imageStore(framebufFinal, pix, vec4(pow(c, vec3(1.0 / RASTER_GAMMA)), 0.0));
++    }
++    else
++    {
++        const vec3 e = max(imageLoad(framebufFinal, pix).rgb, vec3(0.0));
++        const vec3 o = imageLoad(framebufRasterGammaOriginal, pix).rgb;
++        const vec3 encoded = pow(o, vec3(1.0 / RASTER_GAMMA));
++
++        // final image is r11g11b10f: one ulp is at most 2^-6 (R, G) and 2^-5 (B) of the value
++        const vec3 tolerance = encoded * vec3(1.0 / 64.0, 1.0 / 64.0, 1.0 / 32.0) + 1e-5;
++
++        if (all(lessThanEqual(abs(e - encoded), tolerance)))
++        {
++            imageStore(framebufFinal, pix, vec4(o, 0.0));
++        }
++        else
++        {
++            imageStore(framebufFinal, pix, vec4(pow(e, vec3(RASTER_GAMMA)), 0.0));
++        }
++    }
++}
+diff --git a/Source/Shaders/RaygenPrimary.inl b/Source/Shaders/RaygenPrimary.inl
+index 234d854da1a24078f7525fe5695d22780f3bcd4e..a4e5b737dd16a991c043861694e553a6b60580f2 100644
+--- a/Source/Shaders/RaygenPrimary.inl
++++ b/Source/Shaders/RaygenPrimary.inl
+@@ -271,6 +271,7 @@ void main()
+ 
+         // if sky is a rasterized geometry, it was already rendered to albedo framebuf 
+         storeSky(pix, cameraRayDir, globalUniform.skyType != SKY_TYPE_RASTERIZED_GEOMETRY, vec3(1.0), MAX_RAY_LENGTH * 2.0, false);
++        imageStore(framebufDepthRaster, pix, vec4(MAX_RAY_LENGTH * 2.0));
+         return;
+     }
+ 
+@@ -296,6 +297,7 @@ void main()
+     imageStore(framebufMetallicRoughness,   pix, vec4(h.metallic, h.roughness, 0, 0));
+     // save only the first hit's depth for rasterization, as reflections/refraction only may be losely represented via rasterization
+     imageStore(framebufDepth,               pix, vec4(firstHitDepthLinear, gradDepth, firstHitDepthNDC));
++    imageStore(framebufDepthRaster,         pix, vec4(firstHitDepthNDC));
+     imageStore(framebufMotion,              pix, vec4(motionCurToPrev, motionDepthLinearCurToPrev, 0.0));
+     imageStore(framebufSurfacePosition,     pix, vec4(h.hitPosition, uintBitsToFloat(h.instCustomIndex)));
+     imageStore(framebufVisibilityBuffer,    pix, packVisibilityBuffer(primaryPayload));
+@@ -368,6 +370,7 @@ void main()
+     float fullPathLength = firstHitDepthLinear;
+     vec3 prevHitPosition = h.hitPosition;
+     bool wasSplit = false;
++    bool onlyRefracted = true;
+     bool wasPortal = false;
+     vec3 virtualPos = h.hitPosition;
+     vec3 rayDir = cameraRayDir;
+@@ -395,6 +398,7 @@ void main()
+         uint newRayMedia = getNewRayMedia(i, currentRayMedia, h.geometryInstanceFlags);
+ 
+         bool isPortal = isPortalFromFlags(h.geometryInstanceFlags);
++        onlyRefracted = onlyRefracted && !isPortal;
+         bool toRefract = isRefractFromFlags(h.geometryInstanceFlags);
+         bool toReflect = isReflectFromFlags(h.geometryInstanceFlags);
+ 
+@@ -479,6 +483,7 @@ void main()
+         {
+             rayDir = reflect(rayDir, normal);
+             throughput *= F;
++            onlyRefracted = false;
+         }
+ 
+         if (doSplit)
+@@ -506,7 +511,11 @@ void main()
+             throughput *= getMediaTransmittance(currentRayMedia, pow(abs(dot(rayDir, globalUniform.worldUpVector.xyz)), -3));
+ 
+             storeSky(pix, rayDir, true, throughput, firstHitDepthNDC, wasSplit);
+-            return;  
++            if (onlyRefracted)
++            {
++                imageStore(framebufDepthRaster, pix, vec4(1.0));
++            }
++            return;
+         }
+ 
+         float rayLen;
+@@ -556,6 +565,12 @@ void main()
+     imageStore(framebufMetallicRoughness,   pix, vec4(h.metallic, h.roughness, 0, 0));
+     // save only the first hit's depth for rasterization, as reflections/refraction only may be losely represented via rasterization
+     imageStore(framebufDepth,               pix, vec4(fullPathLength, gradDepth, firstHitDepthNDC));
++    // optional raster depth: the surface seen through refractive geometry, never closer than the first hit
++    if (onlyRefracted)
++    {
++        const vec4 clipBehind = globalUniform.projection * (globalUniform.view * vec4(h.hitPosition, 1.0));
++        imageStore(framebufDepthRaster, pix, vec4(max(firstHitDepthNDC, clipBehind.z / clipBehind.w)));
++    }
+     imageStore(framebufMotion,              pix, vec4(motionCurToPrev, motionDepthLinearCurToPrev, 0.0));
+     imageStore(framebufSurfacePosition,     pix, vec4(h.hitPosition, uintBitsToFloat(h.instCustomIndex)));
+     imageStore(framebufVisibilityBuffer,    pix, packVisibilityBuffer(currentPayload));
+diff --git a/Source/Shaders/RsDepthCopying.frag b/Source/Shaders/RsDepthCopying.frag
+index f0095b38cbaaaf8142994b4dfc823a13372c4a9c..f516455ca57198ae34e368ab12c481196b1f79e7 100644
+--- a/Source/Shaders/RsDepthCopying.frag
++++ b/Source/Shaders/RsDepthCopying.frag
+@@ -24,6 +24,7 @@ layout(push_constant) uniform DepthCopyingFrag_BT
+ {
+     uint renderWidth;
+     uint renderHeight;
++    uint depthBehindRefraction;
+ } depthCopyingPush;
+ 
+ #define CHECKERBOARD_FULL_WIDTH depthCopyingPush.renderWidth
+@@ -35,5 +36,31 @@ layout(push_constant) uniform DepthCopyingFrag_BT
+ void main()
+ {
+     const ivec2 pix = ivec2(gl_FragCoord.xy);
+-    gl_FragDepth = texelFetch(framebufDepth_Sampler, getCheckerboardPix(pix), 0).w;
++
++    if (depthCopyingPush.depthBehindRefraction == 0)
++    {
++        gl_FragDepth = texelFetch(framebufDepth_Sampler, getCheckerboardPix(pix), 0).w;
++        return;
++    }
++
++    // depth of the surface seen through refractive geometry;
++    // split (checkerboarded reflection / refraction) pixels refract only on every other pixel,
++    // so take the farthest of the horizontal split neighbours
++    float depth = texelFetch(framebufDepthRaster_Sampler, getCheckerboardPix(pix), 0).r;
++
++    if (texelFetch(framebufThroughput_Sampler, getCheckerboardPix(pix), 0).a > 0.5)
++    {
++        for (int dx = -1; dx <= 1; dx += 2)
++        {
++            const ivec2 n = pix + ivec2(dx, 0);
++
++            if (n.x >= 0 && n.x < int(depthCopyingPush.renderWidth) &&
++                texelFetch(framebufThroughput_Sampler, getCheckerboardPix(n), 0).a > 0.5)
++            {
++                depth = max(depth, texelFetch(framebufDepthRaster_Sampler, getCheckerboardPix(n), 0).r);
++            }
++        }
++    }
++
++    gl_FragDepth = depth;
+ }
+\ No newline at end of file
+diff --git a/Source/Shaders/RsRasterizer.frag b/Source/Shaders/RsRasterizer.frag
+index a36a0d878d30070ad649606b18ccd24b02db2fce..915692d647c4ead47a07700e3708a1db1b33eb2a 100644
+--- a/Source/Shaders/RsRasterizer.frag
++++ b/Source/Shaders/RsRasterizer.frag
+@@ -35,6 +35,8 @@ layout(push_constant) uniform RasterizerFrag_BT
+ } rasterizerFragInfo;
+ 
+ layout (constant_id = 0) const uint alphaTest = 0;
++// if 1, the target holds gamma-encoded values (RgDrawFrameRasterizedParams::blendInGammaSpace)
++layout (constant_id = 1) const uint gammaEncodedOutput = 0;
+ 
+ #define ALPHA_THRESHOLD 0.5
+ 
+@@ -49,4 +51,9 @@ void main()
+             discard;
+         }
+     }
++
++    if (gammaEncodedOutput != 0)
++    {
++        outColor.rgb = pow(max(outColor.rgb, vec3(0.0)), vec3(1.0 / 2.2));
++    }
+ }
+\ No newline at end of file
+diff --git a/Source/VulkanDevice.cpp b/Source/VulkanDevice.cpp
+index bbca021fffa5b6088bd2be7eafd4a4a9b3914bb0..83be6041c4ba9ebc39251bfce6bc0246939e4d71 100644
+--- a/Source/VulkanDevice.cpp
++++ b/Source/VulkanDevice.cpp
+@@ -858,7 +858,7 @@ void VulkanDevice::Render(VkCommandBuffer cmd, const RgDrawFrameInfo &drawInfo)
+         // draw rasterized geometry into the final image
+         rasterizer->DrawToFinalImage(cmd, frameIndex, textureManager,
+                                      uniform->GetData()->view, uniform->GetData()->projection,
+-                                     raysCanBeTraced, drawInfo.pLensFlareParams);
++                                     raysCanBeTraced, drawInfo.pLensFlareParams, drawInfo.pRasterizedParams);
+     }
+ 
+ 

@@ -1,0 +1,481 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sat, 28 Nov 2026 20:57:39 +0100
+Subject: [PATCH] rt(lights): prioritise legacy lights when the light budget is
+ exceeded, log once per level
+
+Over srt_iLightSphMaxCount the legacy lights were dropped first-come, silently. Now they are
+ranked per frame by intensity * f^2/(d^2+f^2) (f falloff, d camera distance) and the top ones
+kept (srt_bLegacyLightPriority, default 1; 0 = old behaviour). A once-per-level log line
+reports the offered/kept/dropped counts; Scene::AddLight logs when it drops any light.
+
+(from m01/light b10a3258)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/RTLights.cpp | 92 +++++++++++++++++--
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     |  1 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  3 +
+ SamTFE/Sources/Engine/Raytracing/Scene.cpp    |  8 ++
+ SamTFE/Sources/Engine/Raytracing/Scene.h      |  2 +
+ SamTSE/Sources/Engine/Raytracing/RTLights.cpp | 92 +++++++++++++++++--
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     |  1 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  3 +
+ SamTSE/Sources/Engine/Raytracing/Scene.cpp    |  8 ++
+ SamTSE/Sources/Engine/Raytracing/Scene.h      |  2 +
+ 10 files changed, 194 insertions(+), 18 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTLights.cpp b/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
+index 9f0bf7c2484885596001f353b7c6994de00c9fad..7dcb1fcb28db7a33be785328bd25303592f95547 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
+@@ -14,6 +14,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA. */
+ 
+ #include <Engine/StdH.h>
++#include <algorithm>
++#include <vector>
+ #include <Engine/Base/Console.h>
+ 
+ #include <Engine/Entities/Entity.h>
+@@ -61,6 +63,7 @@ struct RT_LightCounters
+   INDEX ctLegacyPoint;
+   INDEX ctLegacyAmbient;
+   INDEX ctIgnored;
++  INDEX ctLegacyDropped;
+ };
+ static RT_LightCounters RT_Counters = {};
+ 
+@@ -1009,17 +1012,17 @@ static INDEX RT_TryAddPotentialLight(CEntity *pEn, SSRT::Scene *pScene)
+ // Fill lights get a larger emitter sphere: RTGL1's attenuation ((f - d) / (f - r))^2 is 1 inside
+ // the sphere radius, which approximates SE1's hot-spot plateau, and a larger emitter softens
+ // the shadows that RTGL1 always casts (SE1 fill lights cast none).
+-static void RT_AddLegacyLight(const CLightSource *plsLight, SSRT::Scene *pScene)
++static bool RT_BuildLegacyLight(const CLightSource *plsLight, SSRT::CSphereLight &light)
+ {
+   CEntity *pEn = plsLight->ls_penEntity;
+   const bool bAmbient = RT_IsLegacyAmbientLight(plsLight);
+ 
+   if (RT_LightDebugSkip(true))
+   {
+-    return;
++    return false;
+   }
+ 
+-  SSRT::CSphereLight light = {};
++  light = {};
+   light.plsLight = plsLight;
+   light.entityID = pEn->en_ulID;
+   light.absPosition = pEn->GetLerpedPlacement().pl_PositionVector;
+@@ -1033,18 +1036,82 @@ static void RT_AddLegacyLight(const CLightSource *plsLight, SSRT::Scene *pScene)
+     light.radius = Clamp(h * _srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier,
+                          _srtGlobals.srt_fOriginalLightSphRadiusMin,
+                          Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMax, _srtGlobals.srt_fOriginalLightSphRadiusMin));
+-    RT_Counters.ctLegacyAmbient++;
+   }
+   else
+   {
+     light.color = RT_GetSphericalLightColor(plsLight) * _srtGlobals.srt_fLegacyPointLightIntensity;
+     light.radius = Max(_srtGlobals.srt_fOriginalLightSphRadiusMin, h * _srtGlobals.srt_fOriginalLightSphRadiusMultiplier);
+-    RT_Counters.ctLegacyPoint++;
+   }
+ 
+   light.falloffDistance = f;
++  return true;
++}
+ 
+-  pScene->AddLight(light);
++// SSTRE (M0.1 EXP-020b): cheap per-frame priority for the legacy lights when the light budget
++// would be exceeded: estimated contribution at the camera, intensity * f^2 / (d^2 + f^2)
++// (f = falloff distance, d = distance to the camera). Sector visibility is not used: SSTRE
++// passes no sector IDs to RTGL1 and a per-light visibility test is not cheap.
++static float RT_LegacyLightPriority(const SSRT::CSphereLight &l, const FLOAT3D &vCam)
++{
++  const float fLum = l.color(1) * 0.2126f + l.color(2) * 0.7152f + l.color(3) * 0.0722f;
++  const float f2 = l.falloffDistance * l.falloffDistance;
++  const FLOAT3D vD = l.absPosition - vCam;
++  const float d2 = vD(1) * vD(1) + vD(2) * vD(2) + vD(3) * vD(3);
++  return fLum * f2 / (d2 + f2 + 0.001f);
++}
++
++static void RT_AddLegacyLights(std::vector<SSRT::CSphereLight> &aLights, SSRT::Scene *pScene)
++{
++  const size_t ctMax = (size_t)Max((INDEX)0, _srtGlobals.srt_iLightSphMaxCount);
++  const size_t ctUsed = pScene->GetSphereLightCount();
++  const size_t ctRoom = ctMax > ctUsed ? ctMax - ctUsed : 0;
++
++  if (aLights.size() > ctRoom)
++  {
++    RT_Counters.ctLegacyDropped += (INDEX)(aLights.size() - ctRoom);
++
++    static CTString strLoggedFor;
++    if (strLoggedFor != pScene->GetWorldName())
++    {
++      strLoggedFor = pScene->GetWorldName();
++      CPrintF("SSTRE RT: light budget exceeded (srt_iLightSphMaxCount = %d): %d legacy lights offered, %d room left, "
++              "%d dropped, priority %s (level %s)\n",
++              (int)ctMax, (int)aLights.size(), (int)ctRoom, (int)(aLights.size() - ctRoom),
++              _srtGlobals.srt_bLegacyLightPriority ? "by intensity and distance" : "off, first come first served",
++              pScene->GetWorldName().str_String);
++    }
++
++    if (_srtGlobals.srt_bLegacyLightPriority && ctRoom > 0)
++    {
++      const FLOAT3D vCam = pScene->GetCameraPosition();
++      static std::vector<std::pair<float, size_t>> aScore;
++      aScore.clear();
++      for (size_t i = 0; i < aLights.size(); i++)
++      {
++        aScore.push_back({ RT_LegacyLightPriority(aLights[i], vCam), i });
++      }
++      std::nth_element(aScore.begin(), aScore.begin() + ctRoom - 1, aScore.end(),
++                       [](const std::pair<float, size_t> &a, const std::pair<float, size_t> &b) { return a.first > b.first; });
++      aScore.resize(ctRoom);
++      // keep the original order among the survivors (stable light order for RTGL1)
++      std::sort(aScore.begin(), aScore.end(),
++                [](const std::pair<float, size_t> &a, const std::pair<float, size_t> &b) { return a.second < b.second; });
++
++      static std::vector<SSRT::CSphereLight> aKept;
++      aKept.clear();
++      for (const auto &s : aScore)
++      {
++        aKept.push_back(aLights[s.second]);
++      }
++      aLights.swap(aKept);
++    }
++  }
++
++  for (const SSRT::CSphereLight &l : aLights)
++  {
++    if (RT_IsLegacyAmbientLight(l.plsLight)) { RT_Counters.ctLegacyAmbient++; } else { RT_Counters.ctLegacyPoint++; }
++    pScene->AddLight(l);   // over the budget: Scene::AddLight drops the rest (and logs)
++  }
+ }
+ 
+ 
+@@ -1067,9 +1134,9 @@ static void RT_PrintLightCounters(SSRT::Scene *pScene)
+ 
+   const RT_LightCounters &c = RT_Counters;
+   CPrintF("SSTRE RT lights (frame %d): dir %d, original %d, dynamic %d, muzzle %d, potential %d, "
+-          "legacy point %d, legacy fill %d, still ignored %d (srt_iLegacyLights=%d, srt_iLightDebug=%d)\n",
++          "legacy point %d, legacy fill %d, still ignored %d, legacy dropped by budget %d (srt_iLegacyLights=%d, srt_iLightDebug=%d)\n",
+           iFrame, c.ctDirectional, c.ctOriginal, c.ctDynamic, c.ctMuzzle, c.ctPotential,
+-          c.ctLegacyPoint, c.ctLegacyAmbient, c.ctIgnored,
++          c.ctLegacyPoint, c.ctLegacyAmbient, c.ctIgnored, c.ctLegacyDropped,
+           _srtGlobals.srt_iLegacyLights, _srtGlobals.srt_iLightDebug);
+ }
+ 
+@@ -1113,6 +1180,8 @@ void RT_AddPotentialLightSources(SSRT::Scene *pScene)
+   }
+ 
+   // SSTRE (M0.1 POC-76): convert the remaining legacy static lights, if enabled
++  static std::vector<SSRT::CSphereLight> aLegacy;
++  aLegacy.clear();
+   for (INDEX i = 0; i < RT_IgnoredLights.Count(); i++)
+   {
+     if (aMatched[i])
+@@ -1124,13 +1193,18 @@ void RT_AddPotentialLightSources(SSRT::Scene *pScene)
+ 
+     if (RT_IsLegacyConversionEnabled(plsLight))
+     {
+-      RT_AddLegacyLight(plsLight, pScene);
++      SSRT::CSphereLight light;
++      if (RT_BuildLegacyLight(plsLight, light))
++      {
++        aLegacy.push_back(light);
++      }
+     }
+     else
+     {
+       RT_Counters.ctIgnored++;
+     }
+   }
++  RT_AddLegacyLights(aLegacy, pScene);
+ 
+   RT_PrintLightCounters(pScene);
+   RT_Counters = {};
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index a9329ee4fdf83e7748db16a82569c17f1e209e49..f99ad48a09f27961904c608ea936d270e6d0ee51 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -109,6 +109,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fOriginalLightSphFalloffMultiplier;", &_srtGlobals.srt_fOriginalLightSphFalloffMultiplier);
+ 
+   _pShell->DeclareSymbol("persistent user INDEX srt_iLegacyLights;", &_srtGlobals.srt_iLegacyLights);
++  _pShell->DeclareSymbol("persistent user INDEX srt_bLegacyLightPriority;", &_srtGlobals.srt_bLegacyLightPriority);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyPointLightIntensity;", &_srtGlobals.srt_fLegacyPointLightIntensity);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightIntensity;", &_srtGlobals.srt_fLegacyAmbientLightIntensity);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightRadiusMultiplier;", &_srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index f93733c9cdbc2279e1544fd42dc324b4594f263a..7e220b1e5c22d018752681304c94c4f04d9a7c66 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -83,6 +83,9 @@ struct SSRTGlobals
+   // bit 1: fill lights without LSF_CASTSHADOWS (Light type "Ambient" / "Strong ambient")
+   // default 3 since M0.1 (EXP-020): relights interiors, no change outdoors, ~3 % FPS on 1_2
+   INDEX srt_iLegacyLights = 3;
++  // when the light budget (srt_iLightSphMaxCount) is exceeded: 1 = keep the legacy lights with the
++  // highest priority (intensity and proximity to the camera), 0 = first come first served
++  INDEX srt_bLegacyLightPriority = 1;
+   FLOAT srt_fLegacyPointLightIntensity = 1.0f;
+   FLOAT srt_fLegacyAmbientLightIntensity = 1.0f;
+   FLOAT srt_fLegacyAmbientLightRadiusMultiplier = 0.25f;
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.cpp b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+index 70fc875946bd2767115ea20fff65643b5e41eeb7..d90a20b267d57b4959baf0a963f7b8e33fab1682 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+@@ -385,6 +385,14 @@ void SSRT::Scene::AddLight(const CSphereLight &sphLt)
+ {
+   if (sphLights.size() >= (uint64_t)_srtGlobals.srt_iLightSphMaxCount)
+   {
++    // SSTRE: never drop silently; once per level
++    static CTString strCapLoggedFor;
++    if (strCapLoggedFor != worldName)
++    {
++      strCapLoggedFor = worldName;
++      CPrintF("SSTRE RT: light budget reached (srt_iLightSphMaxCount = %d), further lights are dropped (level %s)\n",
++              (int)_srtGlobals.srt_iLightSphMaxCount, worldName.str_String);
++    }
+     return;
+   }
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.h b/SamTFE/Sources/Engine/Raytracing/Scene.h
+index bc990ae9b22926e0eae671264ee0185d098341eb..0e66a8c6a95911ef821417d2bcd1aca439afb42d 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.h
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.h
+@@ -52,6 +52,8 @@ public:
+   CEntity *GetViewerEntity() const;
+   ULONG GetViewerEntityID() const;
+   const FLOAT3D &GetCameraPosition() const;
++  // number of spherical lights uploaded this frame
++  size_t GetSphereLightCount() const { return sphLights.size(); }
+   const FLOATmatrix3D &GetCameraRotation() const;
+ 
+   void ProcessFirstPersonModel(const CFirstPersonModelInfo &info, ULONG entityId);
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTLights.cpp b/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
+index 9f0bf7c2484885596001f353b7c6994de00c9fad..7dcb1fcb28db7a33be785328bd25303592f95547 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
+@@ -14,6 +14,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA. */
+ 
+ #include <Engine/StdH.h>
++#include <algorithm>
++#include <vector>
+ #include <Engine/Base/Console.h>
+ 
+ #include <Engine/Entities/Entity.h>
+@@ -61,6 +63,7 @@ struct RT_LightCounters
+   INDEX ctLegacyPoint;
+   INDEX ctLegacyAmbient;
+   INDEX ctIgnored;
++  INDEX ctLegacyDropped;
+ };
+ static RT_LightCounters RT_Counters = {};
+ 
+@@ -1009,17 +1012,17 @@ static INDEX RT_TryAddPotentialLight(CEntity *pEn, SSRT::Scene *pScene)
+ // Fill lights get a larger emitter sphere: RTGL1's attenuation ((f - d) / (f - r))^2 is 1 inside
+ // the sphere radius, which approximates SE1's hot-spot plateau, and a larger emitter softens
+ // the shadows that RTGL1 always casts (SE1 fill lights cast none).
+-static void RT_AddLegacyLight(const CLightSource *plsLight, SSRT::Scene *pScene)
++static bool RT_BuildLegacyLight(const CLightSource *plsLight, SSRT::CSphereLight &light)
+ {
+   CEntity *pEn = plsLight->ls_penEntity;
+   const bool bAmbient = RT_IsLegacyAmbientLight(plsLight);
+ 
+   if (RT_LightDebugSkip(true))
+   {
+-    return;
++    return false;
+   }
+ 
+-  SSRT::CSphereLight light = {};
++  light = {};
+   light.plsLight = plsLight;
+   light.entityID = pEn->en_ulID;
+   light.absPosition = pEn->GetLerpedPlacement().pl_PositionVector;
+@@ -1033,18 +1036,82 @@ static void RT_AddLegacyLight(const CLightSource *plsLight, SSRT::Scene *pScene)
+     light.radius = Clamp(h * _srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier,
+                          _srtGlobals.srt_fOriginalLightSphRadiusMin,
+                          Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMax, _srtGlobals.srt_fOriginalLightSphRadiusMin));
+-    RT_Counters.ctLegacyAmbient++;
+   }
+   else
+   {
+     light.color = RT_GetSphericalLightColor(plsLight) * _srtGlobals.srt_fLegacyPointLightIntensity;
+     light.radius = Max(_srtGlobals.srt_fOriginalLightSphRadiusMin, h * _srtGlobals.srt_fOriginalLightSphRadiusMultiplier);
+-    RT_Counters.ctLegacyPoint++;
+   }
+ 
+   light.falloffDistance = f;
++  return true;
++}
+ 
+-  pScene->AddLight(light);
++// SSTRE (M0.1 EXP-020b): cheap per-frame priority for the legacy lights when the light budget
++// would be exceeded: estimated contribution at the camera, intensity * f^2 / (d^2 + f^2)
++// (f = falloff distance, d = distance to the camera). Sector visibility is not used: SSTRE
++// passes no sector IDs to RTGL1 and a per-light visibility test is not cheap.
++static float RT_LegacyLightPriority(const SSRT::CSphereLight &l, const FLOAT3D &vCam)
++{
++  const float fLum = l.color(1) * 0.2126f + l.color(2) * 0.7152f + l.color(3) * 0.0722f;
++  const float f2 = l.falloffDistance * l.falloffDistance;
++  const FLOAT3D vD = l.absPosition - vCam;
++  const float d2 = vD(1) * vD(1) + vD(2) * vD(2) + vD(3) * vD(3);
++  return fLum * f2 / (d2 + f2 + 0.001f);
++}
++
++static void RT_AddLegacyLights(std::vector<SSRT::CSphereLight> &aLights, SSRT::Scene *pScene)
++{
++  const size_t ctMax = (size_t)Max((INDEX)0, _srtGlobals.srt_iLightSphMaxCount);
++  const size_t ctUsed = pScene->GetSphereLightCount();
++  const size_t ctRoom = ctMax > ctUsed ? ctMax - ctUsed : 0;
++
++  if (aLights.size() > ctRoom)
++  {
++    RT_Counters.ctLegacyDropped += (INDEX)(aLights.size() - ctRoom);
++
++    static CTString strLoggedFor;
++    if (strLoggedFor != pScene->GetWorldName())
++    {
++      strLoggedFor = pScene->GetWorldName();
++      CPrintF("SSTRE RT: light budget exceeded (srt_iLightSphMaxCount = %d): %d legacy lights offered, %d room left, "
++              "%d dropped, priority %s (level %s)\n",
++              (int)ctMax, (int)aLights.size(), (int)ctRoom, (int)(aLights.size() - ctRoom),
++              _srtGlobals.srt_bLegacyLightPriority ? "by intensity and distance" : "off, first come first served",
++              pScene->GetWorldName().str_String);
++    }
++
++    if (_srtGlobals.srt_bLegacyLightPriority && ctRoom > 0)
++    {
++      const FLOAT3D vCam = pScene->GetCameraPosition();
++      static std::vector<std::pair<float, size_t>> aScore;
++      aScore.clear();
++      for (size_t i = 0; i < aLights.size(); i++)
++      {
++        aScore.push_back({ RT_LegacyLightPriority(aLights[i], vCam), i });
++      }
++      std::nth_element(aScore.begin(), aScore.begin() + ctRoom - 1, aScore.end(),
++                       [](const std::pair<float, size_t> &a, const std::pair<float, size_t> &b) { return a.first > b.first; });
++      aScore.resize(ctRoom);
++      // keep the original order among the survivors (stable light order for RTGL1)
++      std::sort(aScore.begin(), aScore.end(),
++                [](const std::pair<float, size_t> &a, const std::pair<float, size_t> &b) { return a.second < b.second; });
++
++      static std::vector<SSRT::CSphereLight> aKept;
++      aKept.clear();
++      for (const auto &s : aScore)
++      {
++        aKept.push_back(aLights[s.second]);
++      }
++      aLights.swap(aKept);
++    }
++  }
++
++  for (const SSRT::CSphereLight &l : aLights)
++  {
++    if (RT_IsLegacyAmbientLight(l.plsLight)) { RT_Counters.ctLegacyAmbient++; } else { RT_Counters.ctLegacyPoint++; }
++    pScene->AddLight(l);   // over the budget: Scene::AddLight drops the rest (and logs)
++  }
+ }
+ 
+ 
+@@ -1067,9 +1134,9 @@ static void RT_PrintLightCounters(SSRT::Scene *pScene)
+ 
+   const RT_LightCounters &c = RT_Counters;
+   CPrintF("SSTRE RT lights (frame %d): dir %d, original %d, dynamic %d, muzzle %d, potential %d, "
+-          "legacy point %d, legacy fill %d, still ignored %d (srt_iLegacyLights=%d, srt_iLightDebug=%d)\n",
++          "legacy point %d, legacy fill %d, still ignored %d, legacy dropped by budget %d (srt_iLegacyLights=%d, srt_iLightDebug=%d)\n",
+           iFrame, c.ctDirectional, c.ctOriginal, c.ctDynamic, c.ctMuzzle, c.ctPotential,
+-          c.ctLegacyPoint, c.ctLegacyAmbient, c.ctIgnored,
++          c.ctLegacyPoint, c.ctLegacyAmbient, c.ctIgnored, c.ctLegacyDropped,
+           _srtGlobals.srt_iLegacyLights, _srtGlobals.srt_iLightDebug);
+ }
+ 
+@@ -1113,6 +1180,8 @@ void RT_AddPotentialLightSources(SSRT::Scene *pScene)
+   }
+ 
+   // SSTRE (M0.1 POC-76): convert the remaining legacy static lights, if enabled
++  static std::vector<SSRT::CSphereLight> aLegacy;
++  aLegacy.clear();
+   for (INDEX i = 0; i < RT_IgnoredLights.Count(); i++)
+   {
+     if (aMatched[i])
+@@ -1124,13 +1193,18 @@ void RT_AddPotentialLightSources(SSRT::Scene *pScene)
+ 
+     if (RT_IsLegacyConversionEnabled(plsLight))
+     {
+-      RT_AddLegacyLight(plsLight, pScene);
++      SSRT::CSphereLight light;
++      if (RT_BuildLegacyLight(plsLight, light))
++      {
++        aLegacy.push_back(light);
++      }
+     }
+     else
+     {
+       RT_Counters.ctIgnored++;
+     }
+   }
++  RT_AddLegacyLights(aLegacy, pScene);
+ 
+   RT_PrintLightCounters(pScene);
+   RT_Counters = {};
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index a9329ee4fdf83e7748db16a82569c17f1e209e49..f99ad48a09f27961904c608ea936d270e6d0ee51 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -109,6 +109,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fOriginalLightSphFalloffMultiplier;", &_srtGlobals.srt_fOriginalLightSphFalloffMultiplier);
+ 
+   _pShell->DeclareSymbol("persistent user INDEX srt_iLegacyLights;", &_srtGlobals.srt_iLegacyLights);
++  _pShell->DeclareSymbol("persistent user INDEX srt_bLegacyLightPriority;", &_srtGlobals.srt_bLegacyLightPriority);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyPointLightIntensity;", &_srtGlobals.srt_fLegacyPointLightIntensity);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightIntensity;", &_srtGlobals.srt_fLegacyAmbientLightIntensity);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightRadiusMultiplier;", &_srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index f93733c9cdbc2279e1544fd42dc324b4594f263a..7e220b1e5c22d018752681304c94c4f04d9a7c66 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -83,6 +83,9 @@ struct SSRTGlobals
+   // bit 1: fill lights without LSF_CASTSHADOWS (Light type "Ambient" / "Strong ambient")
+   // default 3 since M0.1 (EXP-020): relights interiors, no change outdoors, ~3 % FPS on 1_2
+   INDEX srt_iLegacyLights = 3;
++  // when the light budget (srt_iLightSphMaxCount) is exceeded: 1 = keep the legacy lights with the
++  // highest priority (intensity and proximity to the camera), 0 = first come first served
++  INDEX srt_bLegacyLightPriority = 1;
+   FLOAT srt_fLegacyPointLightIntensity = 1.0f;
+   FLOAT srt_fLegacyAmbientLightIntensity = 1.0f;
+   FLOAT srt_fLegacyAmbientLightRadiusMultiplier = 0.25f;
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.cpp b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+index 70fc875946bd2767115ea20fff65643b5e41eeb7..d90a20b267d57b4959baf0a963f7b8e33fab1682 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+@@ -385,6 +385,14 @@ void SSRT::Scene::AddLight(const CSphereLight &sphLt)
+ {
+   if (sphLights.size() >= (uint64_t)_srtGlobals.srt_iLightSphMaxCount)
+   {
++    // SSTRE: never drop silently; once per level
++    static CTString strCapLoggedFor;
++    if (strCapLoggedFor != worldName)
++    {
++      strCapLoggedFor = worldName;
++      CPrintF("SSTRE RT: light budget reached (srt_iLightSphMaxCount = %d), further lights are dropped (level %s)\n",
++              (int)_srtGlobals.srt_iLightSphMaxCount, worldName.str_String);
++    }
+     return;
+   }
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.h b/SamTSE/Sources/Engine/Raytracing/Scene.h
+index bc990ae9b22926e0eae671264ee0185d098341eb..0e66a8c6a95911ef821417d2bcd1aca439afb42d 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.h
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.h
+@@ -52,6 +52,8 @@ public:
+   CEntity *GetViewerEntity() const;
+   ULONG GetViewerEntityID() const;
+   const FLOAT3D &GetCameraPosition() const;
++  // number of spherical lights uploaded this frame
++  size_t GetSphereLightCount() const { return sphLights.size(); }
+   const FLOATmatrix3D &GetCameraRotation() const;
+ 
+   void ProcessFirstPersonModel(const CFirstPersonModelInfo &info, ULONG entityId);
