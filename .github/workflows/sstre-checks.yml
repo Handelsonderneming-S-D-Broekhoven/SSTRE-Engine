@@ -3,8 +3,10 @@ name: sstre-checks
 # Real checks only (Phase 1, backlog POC-05). SSTRE-Engine variant:
 #  - validate: Markdown relative links and the forbidden-file scan, using the
 #    umbrella's scripts/validate_repo.py fetched at a PINNED umbrella commit.
-# No REUSE job: the preserved upstream engine import (GPL-2.0-only, upstream
-# headers kept as-is) is not REUSE-compliant and must not be rewritten.
+#  - reuse:    REUSE (SPDX licensing metadata) compliance. Since SSTRE ADR-0008
+#    this repository holds only SSTRE's own patches, tools and docs (no upstream
+#    import), so it is REUSE-compliant; third-party material inside patch files
+#    is declared in REUSE.toml (SSTRE backlog POC-132).
 # No build, no game data, no GPU, no secrets.
 #
 # Upstream history contains a few upstream-distributed archives, demos and
@@ -62,3 +64,23 @@ jobs:
         # SSTRE_VALIDATOR_ARGS is a fixed value from this file, not user input;
         # it is intentionally word-split.
         run: python umbrella/scripts/validate_repo.py --root repo --skip-schemas $SSTRE_VALIDATOR_ARGS
+
+  reuse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install REUSE tool
+        run: python -m pip install --disable-pip-version-check "reuse==5.0.2"
+
+      - name: REUSE lint
+        run: reuse lint

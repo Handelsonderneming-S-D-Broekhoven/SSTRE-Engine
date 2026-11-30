@@ -8,3 +8,88 @@ path = "**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Handelsonderneming S.D. Broekhoven, trading as ITEagle Europe"
 SPDX-License-Identifier = "GPL-2.0-only"
+
+# Third-party material inside patch files (SSTRE docs/governance/patch-provenance-register.md).
+# These tables only add the holders and licences of material that the patches reproduce;
+# SSTRE's own changes stay GPL-2.0-only. When several tables match a file, the last one applies,
+# so each table repeats the SSTRE holder.
+
+# Code ported from Serious-Engine-RT (Sultim Tsyrendashiev, GPL-2.0-only), as content or as
+# context lines of ported files (classic-vk series, ADR-0008 amendment A1).
+[[annotations]]
+path = [
+  "patches/classic-vk/0010-*.patch",
+  "patches/classic-vk/0011-*.patch",
+  "patches/classic-vk/0012-*.patch",
+  "patches/classic-vk/0013-*.patch",
+  "patches/classic-vk/0014-*.patch",
+  "patches/classic-vk/0015-*.patch",
+  "patches/classic-vk/0016-*.patch",
+  "patches/classic-vk/0020-*.patch",
+  "patches/classic-vk/0021-*.patch",
+  "patches/classic-vk/0022-*.patch",
+  "patches/classic-vk/0023-*.patch",
+  "patches/classic-vk/0024-*.patch",
+  "patches/classic-vk/0025-*.patch",
+  "patches/classic-vk/0026-*.patch",
+  "patches/classic-vk/0027-*.patch",
+  "patches/classic-vk/0028-*.patch",
+  "patches/classic-vk/0029-*.patch",
+  "patches/classic-vk/0033-*.patch",
+  "patches/classic-vk/0034-*.patch",
+  "patches/classic-vk/0037-*.patch",
+  "patches/classic-vk/0038-*.patch",
+  "patches/classic-vk/0040-*.patch",
+  "patches/classic-vk/0041-*.patch",
+  "patches/classic-vk/0044-*.patch",
+  "patches/classic-vk/0045-*.patch",
+  "patches/classic-vk/0047-*.patch",
+  "patches/classic-vk/0049-*.patch",
+  "patches/classic-vk/0050-*.patch",
+  "patches/classic-vk/0051-*.patch",
+  "patches/classic-vk/0052-*.patch",
+  "patches/classic-vk/0053-*.patch",
+  "patches/classic-vk/0054-*.patch",
+  "patches/classic-vk/0055-*.patch",
+  "patches/classic-vk/0056-*.patch",
+  "patches/classic-vk/0057-*.patch",
+  "patches/classic-vk/0058-*.patch",
+  "patches/classic-vk/0059-*.patch",
+  "patches/classic-vk/0060-*.patch",
+  "patches/classic-vk/0061-*.patch",
+  "patches/classic-vk/0062-*.patch",
+  "patches/classic-vk/0063-*.patch",
+  "patches/classic-vk/0064-*.patch",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2026 Handelsonderneming S.D. Broekhoven, trading as ITEagle Europe", "2020-2021 Sultim Tsyrendashiev"]
+SPDX-License-Identifier = "GPL-2.0-only"
+
+# RayTracedGL1 (MIT): backport of upstream a2ad71e (0001), context lines of RTGL1 files, and the
+# new shader files of 0008-0010, which are published under MIT.
+[[annotations]]
+path = [
+  "patches/rtgl1/0001-*.patch",
+  "patches/rtgl1/0004-*.patch",
+  "patches/rtgl1/0008-*.patch",
+  "patches/rtgl1/0009-*.patch",
+  "patches/rtgl1/0010-*.patch",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2026 Handelsonderneming S.D. Broekhoven, trading as ITEagle Europe", "2020 Sultim Tsyrendashiev"]
+SPDX-License-Identifier = "GPL-2.0-only AND MIT"
+
+# Zstandard 1.5.7 single-file decompressor, vendored (BSD-3-Clause OR GPL-2.0-only).
+[[annotations]]
+path = "patches/rtgl1/0003-*.patch"
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2026 Handelsonderneming S.D. Broekhoven, trading as ITEagle Europe", "Meta Platforms, Inc. and affiliates"]
+SPDX-License-Identifier = "GPL-2.0-only AND (BSD-3-Clause OR GPL-2.0-only)"
+
+# Parsers regenerated with GNU Bison 3.8.2: the Bison skeleton is GPL-3.0-or-later with the
+# Bison 2.2 special exception, which permits distribution as part of the GPL-2.0-only engine.
+[[annotations]]
+path = "patches/serious-engine-rt/0004-*.patch"
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2026 Handelsonderneming S.D. Broekhoven, trading as ITEagle Europe", "1984, 1989-1990, 2000-2015, 2018-2021 Free Software Foundation, Inc."]
+SPDX-License-Identifier = "GPL-2.0-only AND GPL-3.0-or-later WITH Bison-exception-2.2"
