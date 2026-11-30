@@ -1,0 +1,307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Mon, 30 Nov 2026 14:26:15 +0100
+Subject: [PATCH] rt(alpha): srt_iAlphaTestMode, raster alpha-test rule for
+ ray-traced cut-outs (tfe,tse)
+
+RDF-028 (EXP-032 F2): RTGL1's any-hit keeps a hit if alpha * (1 + avg(rgb))
+>= 0.5, SE's rasterizer alpha-tests at alpha >= 0.5. srt_iAlphaTestMode
+(persistent, default 0 = previous behaviour):
+ 1 = BPOF_TRANSPARENT brush polygons and STT_TRANSPARENT model surfaces that
+     do not fade (the classes SE alpha-tests in raster) are uploaded with
+     RG_GEOMETRY_UPLOAD_ALPHA_TEST_ALPHA_ONLY_BIT (alpha >= 0.5);
+ 2 = as 1, plus ray-traced BPOF_TRANSLUCENT cut-out polygons (alpha-blended
+     first layer, texture alpha channel, full layer alpha).
+Particles, per-texture forced alpha tests and fading models keep the old
+rule. Static brushes take a change at the next world load.
+
+Needs RTGL1 m01/fol2-rtgl1 (upload flag bit 32).
+
+(from m01/fol2 eacf9906)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Sources/Engine/Raytracing/RTBrushes.cpp   | 25 +++++++++++++++++++
+ SamTFE/Sources/Engine/Raytracing/RTModels.cpp |  5 ++++
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     |  1 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  8 ++++++
+ .../Sources/Engine/Raytracing/SSRTObjects.h   |  3 +++
+ SamTFE/Sources/Engine/Raytracing/Scene.cpp    |  4 +++
+ .../Engine/Raytracing/SceneBrushes.cpp        |  4 +++
+ .../Sources/Engine/Raytracing/RTBrushes.cpp   | 25 +++++++++++++++++++
+ SamTSE/Sources/Engine/Raytracing/RTModels.cpp |  5 ++++
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     |  1 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  8 ++++++
+ .../Sources/Engine/Raytracing/SSRTObjects.h   |  3 +++
+ SamTSE/Sources/Engine/Raytracing/Scene.cpp    |  4 +++
+ .../Engine/Raytracing/SceneBrushes.cpp        |  4 +++
+ 14 files changed, 100 insertions(+)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp b/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp
+index 57e0e9eb42bc3c3704aecb294bf382441f3e570a..9483b6877d30aed6f15c1f7abb597604f67f1d9c 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp
+@@ -288,6 +288,29 @@ static RgGeometryPassThroughType RT_GetPassThroughType(uint32_t bpofFlags, bool
+ }
+ 
+ 
++// FOL2 (RDF-028, EXP-032b): ray-traced alpha-tested polygons that SE's rasterizer alpha-tests at 0.5
++// (srt_iAlphaTestMode 1: BPOF_TRANSPARENT; 2: also translucent cut-outs, see RT_IsTranslucentRasterized)
++static bool RT_IsBrushAlphaTestAlphaOnly(uint32_t bpofFlags, RgGeometryPassThroughType passThroughType, bool isRasterized,
++                                         const UBYTE *layerBlend, const COLOR *layerColor, CBrushPolygonTexture *const *textures)
++{
++  if (_srtGlobals.srt_iAlphaTestMode <= 0 || isRasterized || passThroughType != RG_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED)
++  {
++    return false;
++  }
++  if (bpofFlags & BPOF_TRANSPARENT)
++  {
++    return true;
++  }
++  if (_srtGlobals.srt_iAlphaTestMode < 2 || !(bpofFlags & BPOF_TRANSLUCENT) || textures[0] == nullptr)
++  {
++    return false;
++  }
++  CTextureData *td = (CTextureData *)textures[0]->bpt_toTexture.GetData();
++  return td != nullptr && (td->td_ulFlags & TEX_ALPHACHANNEL) && (layerBlend[0] & STXF_BLEND_MASK) == STXF_BLEND_ALPHA &&
++         (UBYTE)(layerColor[0] & CT_AMASK) == 255;
++}
++
++
+ static RgGeometryMaterialBlendType RT_GetMaterialBlendType(UBYTE layerBlendingType)
+ {
+   switch (layerBlendingType & STXF_BLEND_MASK)
+@@ -383,6 +406,8 @@ static void RT_FlushBrushInfo(CEntity *penBrush, uint32_t brushPartIndex, const
+   
+   brushInfo.isRasterized = isRasterized;
+   brushInfo.isTranslucentPolygon = (f.polygonFlags & BPOF_TRANSLUCENT) != 0;
++  brushInfo.alphaTestAlphaOnly = RT_IsBrushAlphaTestAlphaOnly(f.polygonFlags, brushInfo.passThroughType, isRasterized,
++                                                              f.blending.layerBlendingType, f.blending.layerColor, f.textures);
+ 
+   if (isSky)
+   {
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+index 078e5b6ddbbd80f0abac110a11d4cb2eed689e0c..33e6d6438705e9505c129bd8de189351d6918367 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -573,6 +573,11 @@ static void FlushModelInfo(ULONG entityID,
+     td = nullptr;
+   }
+ 
++  // FOL2 (RDF-028, EXP-032b): STT_TRANSPARENT surfaces are alpha-tested at 0.5 in SE's rasterizer;
++  // fading models (forceTranslucency) and per-texture forced alpha tests keep the old rule
++  modelInfo.alphaTestAlphaOnly = _srtGlobals.srt_iAlphaTestMode > 0 && stt == STT_TRANSPARENT && !forceTranslucency &&
++                                 !modelInfo.isRasterized && modelInfo.passThroughType == RG_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED;
++
+   modelInfo.visibilityType = pScene->GetCustomInfo()->GetModelMaskBit(modelInfo.absPosition);
+ 
+   if (isFirstPersonWeapon)
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index 024985a6900754260502543a73d8b12bb9b22519..f8a9e9c098e1f49cb280cb620590fc77733f628c 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -81,6 +81,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_iSkyLayerOrder;", &_srtGlobals.srt_iSkyLayerOrder);
+   _pShell->DeclareSymbol("           user INDEX srt_iSkyDebug;", &_srtGlobals.srt_iSkyDebug);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentModelMode;", &_srtGlobals.srt_iTranslucentModelMode);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iAlphaTestMode;", &_srtGlobals.srt_iAlphaTestMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iEffectModelShading;", &_srtGlobals.srt_iEffectModelShading);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTexturesOriginalSRGB;", &_srtGlobals.srt_bTexturesOriginalSRGB);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreDynamicTexCoords;", &_srtGlobals.srt_bIgnoreDynamicTexCoords);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 7d94ecf849d446e1b22ca0a77de03688916439ca..6e15a70ef50781b9028845e40ec8cecdebcab735 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -60,6 +60,14 @@ struct SSRTGlobals
+   // SKY: diagnostics, 1 = one SSTRE_SKY line per second (storm blendings, sky draws, exposure state)
+   INDEX srt_iSkyDebug = 0;
+   INDEX srt_iTranslucentModelMode = 1;
++  // FOL2 (RDF-028, EXP-032b): alpha test of ray-traced cut-outs. 0 = Serious-Engine-RT rule for all
++  // alpha-tested geometry (a hit is kept if alpha * (1 + avg(rgb)) >= 0.5, so bright texels pass down
++  // to alpha 0.25); 1 = the raster rule alpha >= 0.5 for the classes SE alpha-tests in raster
++  // (BPOF_TRANSPARENT brush polygons, STT_TRANSPARENT model surfaces that do not fade); 2 = as 1 and
++  // also ray-traced BPOF_TRANSLUCENT cut-out polygons (alpha-blended first layer, texture alpha channel,
++  // full layer alpha). Other alpha-tested geometry (particles, forced lists, fading models) keeps the
++  // old rule. Static brushes take a change at the next world load.
++  INDEX srt_iAlphaTestMode = 0;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+   // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h b/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
+index 3754d681d96dfcf03c5d55c5938e24441f1950b9..550017d1ccd16ddb1df836608c22bd5d1b7f8f7f 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
+@@ -71,6 +71,9 @@ struct CAbstractGeometry
+ 
+   RgGeometryPrimaryVisibilityType visibilityType;
+ 
++  // FOL2: alpha-tested with the raster rule (alpha >= 0.5), see srt_iAlphaTestMode
++  bool                alphaTestAlphaOnly = false;
++
+ public:
+   virtual ~CAbstractGeometry() = default;
+   virtual uint64_t    GetUniqueID() const = 0;
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.cpp b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+index 283030de01346abbeb9163b185cc8e07dacb7330..b853934d4701508a0ee3229ecb2f93c3b5187cd7 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+@@ -279,6 +279,10 @@ void SSRT::Scene::AddModel(const CModelGeometry &model)
+     info.pVertexData = model.vertices;
+     info.pNormalData = model.normals;
+     info.flags = model.invertedNormals ? RG_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT : 0;
++    if (model.alphaTestAlphaOnly)
++    {
++      info.flags |= RG_GEOMETRY_UPLOAD_ALPHA_TEST_ALPHA_ONLY_BIT;
++    }
+     info.pTexCoordLayerData[0] = model.texCoordLayers[0];
+     info.pTexCoordLayerData[1] = nullptr;
+     info.pTexCoordLayerData[2] = nullptr;
+diff --git a/SamTFE/Sources/Engine/Raytracing/SceneBrushes.cpp b/SamTFE/Sources/Engine/Raytracing/SceneBrushes.cpp
+index b97c30a4eea99546bb7e77ef73f38a37fc503ebf..ba3c202a2c725953367fac99bf584d6ac9c3e6e3 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SceneBrushes.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SceneBrushes.cpp
+@@ -149,6 +149,10 @@ void SSRT::SceneBrushes::RegisterBrush(const CBrushGeometry &brush)
+     };
+ 
+     stInfo.flags = brush.noMediaChangeOnRefraction ? RG_GEOMETRY_UPLOAD_NO_MEDIA_CHANGE_ON_REFRACT_BIT : 0;
++    if (brush.alphaTestAlphaOnly)
++    {
++      stInfo.flags |= RG_GEOMETRY_UPLOAD_ALPHA_TEST_ALPHA_ONLY_BIT;
++    }
+ 
+     if (stInfo.passThroughType == RG_GEOMETRY_PASS_THROUGH_TYPE_MIRROR || 
+         stInfo.passThroughType == RG_GEOMETRY_PASS_THROUGH_TYPE_PORTAL)
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp b/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp
+index 57e0e9eb42bc3c3704aecb294bf382441f3e570a..9483b6877d30aed6f15c1f7abb597604f67f1d9c 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp
+@@ -288,6 +288,29 @@ static RgGeometryPassThroughType RT_GetPassThroughType(uint32_t bpofFlags, bool
+ }
+ 
+ 
++// FOL2 (RDF-028, EXP-032b): ray-traced alpha-tested polygons that SE's rasterizer alpha-tests at 0.5
++// (srt_iAlphaTestMode 1: BPOF_TRANSPARENT; 2: also translucent cut-outs, see RT_IsTranslucentRasterized)
++static bool RT_IsBrushAlphaTestAlphaOnly(uint32_t bpofFlags, RgGeometryPassThroughType passThroughType, bool isRasterized,
++                                         const UBYTE *layerBlend, const COLOR *layerColor, CBrushPolygonTexture *const *textures)
++{
++  if (_srtGlobals.srt_iAlphaTestMode <= 0 || isRasterized || passThroughType != RG_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED)
++  {
++    return false;
++  }
++  if (bpofFlags & BPOF_TRANSPARENT)
++  {
++    return true;
++  }
++  if (_srtGlobals.srt_iAlphaTestMode < 2 || !(bpofFlags & BPOF_TRANSLUCENT) || textures[0] == nullptr)
++  {
++    return false;
++  }
++  CTextureData *td = (CTextureData *)textures[0]->bpt_toTexture.GetData();
++  return td != nullptr && (td->td_ulFlags & TEX_ALPHACHANNEL) && (layerBlend[0] & STXF_BLEND_MASK) == STXF_BLEND_ALPHA &&
++         (UBYTE)(layerColor[0] & CT_AMASK) == 255;
++}
++
++
+ static RgGeometryMaterialBlendType RT_GetMaterialBlendType(UBYTE layerBlendingType)
+ {
+   switch (layerBlendingType & STXF_BLEND_MASK)
+@@ -383,6 +406,8 @@ static void RT_FlushBrushInfo(CEntity *penBrush, uint32_t brushPartIndex, const
+   
+   brushInfo.isRasterized = isRasterized;
+   brushInfo.isTranslucentPolygon = (f.polygonFlags & BPOF_TRANSLUCENT) != 0;
++  brushInfo.alphaTestAlphaOnly = RT_IsBrushAlphaTestAlphaOnly(f.polygonFlags, brushInfo.passThroughType, isRasterized,
++                                                              f.blending.layerBlendingType, f.blending.layerColor, f.textures);
+ 
+   if (isSky)
+   {
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+index 078e5b6ddbbd80f0abac110a11d4cb2eed689e0c..33e6d6438705e9505c129bd8de189351d6918367 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -573,6 +573,11 @@ static void FlushModelInfo(ULONG entityID,
+     td = nullptr;
+   }
+ 
++  // FOL2 (RDF-028, EXP-032b): STT_TRANSPARENT surfaces are alpha-tested at 0.5 in SE's rasterizer;
++  // fading models (forceTranslucency) and per-texture forced alpha tests keep the old rule
++  modelInfo.alphaTestAlphaOnly = _srtGlobals.srt_iAlphaTestMode > 0 && stt == STT_TRANSPARENT && !forceTranslucency &&
++                                 !modelInfo.isRasterized && modelInfo.passThroughType == RG_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED;
++
+   modelInfo.visibilityType = pScene->GetCustomInfo()->GetModelMaskBit(modelInfo.absPosition);
+ 
+   if (isFirstPersonWeapon)
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index 024985a6900754260502543a73d8b12bb9b22519..f8a9e9c098e1f49cb280cb620590fc77733f628c 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -81,6 +81,7 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_iSkyLayerOrder;", &_srtGlobals.srt_iSkyLayerOrder);
+   _pShell->DeclareSymbol("           user INDEX srt_iSkyDebug;", &_srtGlobals.srt_iSkyDebug);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentModelMode;", &_srtGlobals.srt_iTranslucentModelMode);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iAlphaTestMode;", &_srtGlobals.srt_iAlphaTestMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iEffectModelShading;", &_srtGlobals.srt_iEffectModelShading);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTexturesOriginalSRGB;", &_srtGlobals.srt_bTexturesOriginalSRGB);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bIgnoreDynamicTexCoords;", &_srtGlobals.srt_bIgnoreDynamicTexCoords);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 7d94ecf849d446e1b22ca0a77de03688916439ca..6e15a70ef50781b9028845e40ec8cecdebcab735 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -60,6 +60,14 @@ struct SSRTGlobals
+   // SKY: diagnostics, 1 = one SSTRE_SKY line per second (storm blendings, sky draws, exposure state)
+   INDEX srt_iSkyDebug = 0;
+   INDEX srt_iTranslucentModelMode = 1;
++  // FOL2 (RDF-028, EXP-032b): alpha test of ray-traced cut-outs. 0 = Serious-Engine-RT rule for all
++  // alpha-tested geometry (a hit is kept if alpha * (1 + avg(rgb)) >= 0.5, so bright texels pass down
++  // to alpha 0.25); 1 = the raster rule alpha >= 0.5 for the classes SE alpha-tests in raster
++  // (BPOF_TRANSPARENT brush polygons, STT_TRANSPARENT model surfaces that do not fade); 2 = as 1 and
++  // also ray-traced BPOF_TRANSLUCENT cut-out polygons (alpha-blended first layer, texture alpha channel,
++  // full layer alpha). Other alpha-tested geometry (particles, forced lists, fading models) keeps the
++  // old rule. Static brushes take a change at the next world load.
++  INDEX srt_iAlphaTestMode = 0;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+   // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h b/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
+index 3754d681d96dfcf03c5d55c5938e24441f1950b9..550017d1ccd16ddb1df836608c22bd5d1b7f8f7f 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
+@@ -71,6 +71,9 @@ struct CAbstractGeometry
+ 
+   RgGeometryPrimaryVisibilityType visibilityType;
+ 
++  // FOL2: alpha-tested with the raster rule (alpha >= 0.5), see srt_iAlphaTestMode
++  bool                alphaTestAlphaOnly = false;
++
+ public:
+   virtual ~CAbstractGeometry() = default;
+   virtual uint64_t    GetUniqueID() const = 0;
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.cpp b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+index 283030de01346abbeb9163b185cc8e07dacb7330..b853934d4701508a0ee3229ecb2f93c3b5187cd7 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+@@ -279,6 +279,10 @@ void SSRT::Scene::AddModel(const CModelGeometry &model)
+     info.pVertexData = model.vertices;
+     info.pNormalData = model.normals;
+     info.flags = model.invertedNormals ? RG_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT : 0;
++    if (model.alphaTestAlphaOnly)
++    {
++      info.flags |= RG_GEOMETRY_UPLOAD_ALPHA_TEST_ALPHA_ONLY_BIT;
++    }
+     info.pTexCoordLayerData[0] = model.texCoordLayers[0];
+     info.pTexCoordLayerData[1] = nullptr;
+     info.pTexCoordLayerData[2] = nullptr;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SceneBrushes.cpp b/SamTSE/Sources/Engine/Raytracing/SceneBrushes.cpp
+index b97c30a4eea99546bb7e77ef73f38a37fc503ebf..ba3c202a2c725953367fac99bf584d6ac9c3e6e3 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SceneBrushes.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SceneBrushes.cpp
+@@ -149,6 +149,10 @@ void SSRT::SceneBrushes::RegisterBrush(const CBrushGeometry &brush)
+     };
+ 
+     stInfo.flags = brush.noMediaChangeOnRefraction ? RG_GEOMETRY_UPLOAD_NO_MEDIA_CHANGE_ON_REFRACT_BIT : 0;
++    if (brush.alphaTestAlphaOnly)
++    {
++      stInfo.flags |= RG_GEOMETRY_UPLOAD_ALPHA_TEST_ALPHA_ONLY_BIT;
++    }
+ 
+     if (stInfo.passThroughType == RG_GEOMETRY_PASS_THROUGH_TYPE_MIRROR || 
+         stInfo.passThroughType == RG_GEOMETRY_PASS_THROUGH_TYPE_PORTAL)

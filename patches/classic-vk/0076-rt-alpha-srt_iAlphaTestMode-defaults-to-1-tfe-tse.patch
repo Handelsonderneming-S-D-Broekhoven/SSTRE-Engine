@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Mon, 30 Nov 2026 15:41:51 +0100
+Subject: [PATCH] rt(alpha): srt_iAlphaTestMode defaults to 1 (tfe,tse)
+
+EXP-032b: the raster alpha-test rule engages only on the raster alpha-tested
+classes, no regression or errors in the A/B (RT/Vulkan, SSTRE/Classic
+textures, TSE 1_1 and TFE 01), FPS neutral (TSE 1_1 RT 1080p 50.9 -> 50.3,
+TFE 04 57.4 -> 57.4, within run-to-run noise). Mode 2 stays opt-in.
+
+(from m01/fol2 7115c7b7)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h | 2 +-
+ SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 6e15a70ef50781b9028845e40ec8cecdebcab735..27039c8af623e99254fa601e3ed023a7d1409628 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -67,7 +67,7 @@ struct SSRTGlobals
+   // also ray-traced BPOF_TRANSLUCENT cut-out polygons (alpha-blended first layer, texture alpha channel,
+   // full layer alpha). Other alpha-tested geometry (particles, forced lists, fading models) keeps the
+   // old rule. Static brushes take a change at the next world load.
+-  INDEX srt_iAlphaTestMode = 0;
++  INDEX srt_iAlphaTestMode = 1;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+   // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 6e15a70ef50781b9028845e40ec8cecdebcab735..27039c8af623e99254fa601e3ed023a7d1409628 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -67,7 +67,7 @@ struct SSRTGlobals
+   // also ray-traced BPOF_TRANSLUCENT cut-out polygons (alpha-blended first layer, texture alpha channel,
+   // full layer alpha). Other alpha-tested geometry (particles, forced lists, fading models) keeps the
+   // old rule. Static brushes take a change at the next world load.
+-  INDEX srt_iAlphaTestMode = 0;
++  INDEX srt_iAlphaTestMode = 1;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+   // SSTRE: first-person weapon drawn as if with its own projection (FOV, front clip)

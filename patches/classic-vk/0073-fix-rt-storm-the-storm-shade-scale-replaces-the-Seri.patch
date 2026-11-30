@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Mon, 30 Nov 2026 00:59:44 +0100
+Subject: [PATCH] fix(rt,storm): the storm shade scale replaces the
+ Serious-Engine-RT cloud model (tfe,tse)
+
+TFE 01_Hatshepsut is tuned with sun_depends_on_clouds/skybox_depends_on_clouds:
+the RT sun is scaled by (1 - storm-cloud opacity) and the sky by up to 0.05.
+The generic storm shade scale (FXT2, GetStormShadeScale, ~0.048 at full storm)
+models the same SE storm and was multiplied on top, so the storm sky light
+dropped to ~0.001 and the scene went black. srt_iAnimatedBlendMode now selects
+one model: 0 = cloud model only (preview2), 1 = shade scale only (default),
+2 = both stacked (preview3/4 behaviour, diagnostic).
+
+(from m01/sky 03baf5e5)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp | 13 +++++++++++--
+ SamTFE/Sources/Engine/Raytracing/CustomInfo.h   |  2 ++
+ SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h  |  2 ++
+ SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp | 13 +++++++++++--
+ SamTSE/Sources/Engine/Raytracing/CustomInfo.h   |  2 ++
+ SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h  |  2 ++
+ 6 files changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp b/SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp
+index eeeb8971c6be25402481ca9cdf4b749938501543..129e684acc631bb9348ab74e62825e7aa67c43ab 100644
+--- a/SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/CustomInfo.cpp
+@@ -763,16 +763,25 @@ FLOAT3D SSRT::CustomInfo::GetAnimatedSunDirection(const FLOAT3D &vOriginalEuler)
+   return FLOAT3D(0, 0, -1) * mLerped;
+ }
+ 
++// SKY: the Serious-Engine-RT cloud model (tuning sun_depends_on_clouds / skybox_depends_on_clouds, cloud opacity
++// read from the storm-cloud sky layer) and the generic storm shade scale (FXT2, GetStormShadeScale) model the same
++// SE storm. Stacked (preview3/4) they darken the storm twice. srt_iAnimatedBlendMode: 0 = cloud model only
++// (preview2), 1 = shade scale only (default), 2 = both (preview3/4, diagnostic).
++bool SSRT::CustomInfo::IsLegacyCloudModelActive() const
++{
++  return _srtGlobals.srt_iAnimatedBlendMode <= 0 || _srtGlobals.srt_iAnimatedBlendMode >= 2;
++}
++
+ FLOAT SSRT::CustomInfo::GetCloudsOpacity() const
+ {
+-  return bSunIntensityDependsOnSkyClouds ? fSkyCloudsOpacity : 0.0f;
++  return (bSunIntensityDependsOnSkyClouds && IsLegacyCloudModelActive()) ? fSkyCloudsOpacity : 0.0f;
+ }
+ 
+ FLOAT SSRT::CustomInfo::GetSkyIntensity() const
+ {
+   return 
+     _srtGlobals.srt_fSkyColorMultiplier *
+-    (bSkyboxIntensityDependsOnSkyClouds ? Lerp(1.0f, fSkyboxCloudyIntensity, fSkyCloudsOpacity) : 1.0f);
++    ((bSkyboxIntensityDependsOnSkyClouds && IsLegacyCloudModelActive()) ? Lerp(1.0f, fSkyboxCloudyIntensity, fSkyCloudsOpacity) : 1.0f);
+ }
+ 
+ // FXT2: SE animates world blending entry 9 ("Wsc shade", STXF_BLEND_SHADE) with the storm and the lightning
+diff --git a/SamTFE/Sources/Engine/Raytracing/CustomInfo.h b/SamTFE/Sources/Engine/Raytracing/CustomInfo.h
+index 74b1b8709efc9345ef0132f5f03c9a6736986a9f..efadd038c332b47da7e68083101dbb1cc36f848f 100644
+--- a/SamTFE/Sources/Engine/Raytracing/CustomInfo.h
++++ b/SamTFE/Sources/Engine/Raytracing/CustomInfo.h
+@@ -106,6 +106,8 @@ public:
+   FLOAT GetSkyIntensity() const;
+   // FXT2 (srt_iAnimatedBlendMode): sun/sky multiplier from the animated world shade blending (storm, lightning flash)
+   FLOAT GetStormShadeScale() const;
++  // SKY: false when the shade scale replaces the Serious-Engine-RT cloud model (srt_iAnimatedBlendMode 1)
++  bool IsLegacyCloudModelActive() const;
+   FLOAT GetSkySaturation() const;
+   RgSkyType GetLevelSkyType() const;
+   FLOAT GetFlashlightIntensityForLevel(const FLOAT3D &vCameraPosition) const;
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 00301ea98cd0991b53d915a2358d3024a012b493..04f5fa35f0e9ed132858a2288916d9eb611e2109 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -50,6 +50,8 @@ struct SSRTGlobals
+   // surface colour only); 1 = apply SE model shading (FindModelLights + AdjustShadingParameters,
+   // per-vertex as in RenderModel_View) to non-fullbright rasterized model surfaces, as raster does
+   INDEX srt_iEffectModelShading = 1;
++  // FXT2/SKY: storm and lightning shade scale on the RT sun and sky; 0 = Serious-Engine-RT cloud model only,
++  // 1 = shade scale only (default), 2 = both stacked (preview3/4 behaviour, darkens the storm twice)
+   INDEX srt_iAnimatedBlendMode = 1;
+   // SKY: 0 = Serious-Engine-RT order (sky layers in batch order, all with depth write); 1 = SE order:
+   // opaque background polygons first, translucent ones after them, far to near, blended layers without depth write
+diff --git a/SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp b/SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp
+index eeeb8971c6be25402481ca9cdf4b749938501543..129e684acc631bb9348ab74e62825e7aa67c43ab 100644
+--- a/SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/CustomInfo.cpp
+@@ -763,16 +763,25 @@ FLOAT3D SSRT::CustomInfo::GetAnimatedSunDirection(const FLOAT3D &vOriginalEuler)
+   return FLOAT3D(0, 0, -1) * mLerped;
+ }
+ 
++// SKY: the Serious-Engine-RT cloud model (tuning sun_depends_on_clouds / skybox_depends_on_clouds, cloud opacity
++// read from the storm-cloud sky layer) and the generic storm shade scale (FXT2, GetStormShadeScale) model the same
++// SE storm. Stacked (preview3/4) they darken the storm twice. srt_iAnimatedBlendMode: 0 = cloud model only
++// (preview2), 1 = shade scale only (default), 2 = both (preview3/4, diagnostic).
++bool SSRT::CustomInfo::IsLegacyCloudModelActive() const
++{
++  return _srtGlobals.srt_iAnimatedBlendMode <= 0 || _srtGlobals.srt_iAnimatedBlendMode >= 2;
++}
++
+ FLOAT SSRT::CustomInfo::GetCloudsOpacity() const
+ {
+-  return bSunIntensityDependsOnSkyClouds ? fSkyCloudsOpacity : 0.0f;
++  return (bSunIntensityDependsOnSkyClouds && IsLegacyCloudModelActive()) ? fSkyCloudsOpacity : 0.0f;
+ }
+ 
+ FLOAT SSRT::CustomInfo::GetSkyIntensity() const
+ {
+   return 
+     _srtGlobals.srt_fSkyColorMultiplier *
+-    (bSkyboxIntensityDependsOnSkyClouds ? Lerp(1.0f, fSkyboxCloudyIntensity, fSkyCloudsOpacity) : 1.0f);
++    ((bSkyboxIntensityDependsOnSkyClouds && IsLegacyCloudModelActive()) ? Lerp(1.0f, fSkyboxCloudyIntensity, fSkyCloudsOpacity) : 1.0f);
+ }
+ 
+ // FXT2: SE animates world blending entry 9 ("Wsc shade", STXF_BLEND_SHADE) with the storm and the lightning
+diff --git a/SamTSE/Sources/Engine/Raytracing/CustomInfo.h b/SamTSE/Sources/Engine/Raytracing/CustomInfo.h
+index 74b1b8709efc9345ef0132f5f03c9a6736986a9f..efadd038c332b47da7e68083101dbb1cc36f848f 100644
+--- a/SamTSE/Sources/Engine/Raytracing/CustomInfo.h
++++ b/SamTSE/Sources/Engine/Raytracing/CustomInfo.h
+@@ -106,6 +106,8 @@ public:
+   FLOAT GetSkyIntensity() const;
+   // FXT2 (srt_iAnimatedBlendMode): sun/sky multiplier from the animated world shade blending (storm, lightning flash)
+   FLOAT GetStormShadeScale() const;
++  // SKY: false when the shade scale replaces the Serious-Engine-RT cloud model (srt_iAnimatedBlendMode 1)
++  bool IsLegacyCloudModelActive() const;
+   FLOAT GetSkySaturation() const;
+   RgSkyType GetLevelSkyType() const;
+   FLOAT GetFlashlightIntensityForLevel(const FLOAT3D &vCameraPosition) const;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 00301ea98cd0991b53d915a2358d3024a012b493..04f5fa35f0e9ed132858a2288916d9eb611e2109 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -50,6 +50,8 @@ struct SSRTGlobals
+   // surface colour only); 1 = apply SE model shading (FindModelLights + AdjustShadingParameters,
+   // per-vertex as in RenderModel_View) to non-fullbright rasterized model surfaces, as raster does
+   INDEX srt_iEffectModelShading = 1;
++  // FXT2/SKY: storm and lightning shade scale on the RT sun and sky; 0 = Serious-Engine-RT cloud model only,
++  // 1 = shade scale only (default), 2 = both stacked (preview3/4 behaviour, darkens the storm twice)
+   INDEX srt_iAnimatedBlendMode = 1;
+   // SKY: 0 = Serious-Engine-RT order (sky layers in batch order, all with depth write); 1 = SE order:
+   // opaque background polygons first, translucent ones after them, far to near, blended layers without depth write

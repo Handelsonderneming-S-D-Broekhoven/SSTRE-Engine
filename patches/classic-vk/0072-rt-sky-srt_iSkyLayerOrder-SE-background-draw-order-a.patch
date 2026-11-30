@@ -1,0 +1,802 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Mon, 30 Nov 2026 00:42:20 +0100
+Subject: [PATCH] rt(sky): srt_iSkyLayerOrder (SE background draw order) and
+ srt_iSkyDebug diagnostics (tfe,tse)
+
+srt_iSkyLayerOrder 1 draws the background like CRenderer::DrawToScreen: opaque
+background polygons and models first, translucent background portals after them,
+far to near from the background viewer, then background particles; blended sky
+layers do not write depth. 0 (default) keeps the Serious-Engine-RT order, where
+the rasterized sky batches follow the texture/blend sort and every layer writes
+depth. srt_iSkyDebug 1 prints one SSTRE_SKY line per second (storm blendings 8/9,
+storm shade scale, RT sun/sky multipliers, exposure range, sky draw counts).
+
+(from m01/sky 0f79aa8d)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Sources/Engine/Raytracing/RTBrushes.cpp   |   1 +
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     |   2 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |   5 +
+ .../Sources/Engine/Raytracing/SSRTObjects.h   |   4 +
+ SamTFE/Sources/Engine/Raytracing/Scene.cpp    |  83 ++++++++++++-
+ SamTFE/Sources/Engine/Raytracing/Scene.h      |   2 +
+ .../Engine/Raytracing/SceneBrushes.cpp        | 111 ++++++++++++++++++
+ .../Sources/Engine/Raytracing/SceneBrushes.h  |  31 +++++
+ .../Sources/Engine/Raytracing/RTBrushes.cpp   |   1 +
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     |   2 +
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |   5 +
+ .../Sources/Engine/Raytracing/SSRTObjects.h   |   4 +
+ SamTSE/Sources/Engine/Raytracing/Scene.cpp    |  83 ++++++++++++-
+ SamTSE/Sources/Engine/Raytracing/Scene.h      |   2 +
+ .../Engine/Raytracing/SceneBrushes.cpp        | 111 ++++++++++++++++++
+ .../Sources/Engine/Raytracing/SceneBrushes.h  |  31 +++++
+ 16 files changed, 472 insertions(+), 6 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp b/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp
+index 991be0196759e89daf18f1c524aba5f9257ccf12..57e0e9eb42bc3c3704aecb294bf382441f3e570a 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTBrushes.cpp
+@@ -382,6 +382,7 @@ static void RT_FlushBrushInfo(CEntity *penBrush, uint32_t brushPartIndex, const
+   brushInfo.isSky = isSky;
+   
+   brushInfo.isRasterized = isRasterized;
++  brushInfo.isTranslucentPolygon = (f.polygonFlags & BPOF_TRANSLUCENT) != 0;
+ 
+   if (isSky)
+   {
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index e2630b973501b234c031ec0a96cc32e36121d057..024985a6900754260502543a73d8b12bb9b22519 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -78,6 +78,8 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentBrushMode;", &_srtGlobals.srt_iTranslucentBrushMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iAdditiveEffectMode;", &_srtGlobals.srt_iAdditiveEffectMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iAnimatedBlendMode;", &_srtGlobals.srt_iAnimatedBlendMode);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iSkyLayerOrder;", &_srtGlobals.srt_iSkyLayerOrder);
++  _pShell->DeclareSymbol("           user INDEX srt_iSkyDebug;", &_srtGlobals.srt_iSkyDebug);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentModelMode;", &_srtGlobals.srt_iTranslucentModelMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iEffectModelShading;", &_srtGlobals.srt_iEffectModelShading);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTexturesOriginalSRGB;", &_srtGlobals.srt_bTexturesOriginalSRGB);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 9665334955c7a2f59abebf13a57a3259f670ff10..00301ea98cd0991b53d915a2358d3024a012b493 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -51,6 +51,11 @@ struct SSRTGlobals
+   // per-vertex as in RenderModel_View) to non-fullbright rasterized model surfaces, as raster does
+   INDEX srt_iEffectModelShading = 1;
+   INDEX srt_iAnimatedBlendMode = 1;
++  // SKY: 0 = Serious-Engine-RT order (sky layers in batch order, all with depth write); 1 = SE order:
++  // opaque background polygons first, translucent ones after them, far to near, blended layers without depth write
++  INDEX srt_iSkyLayerOrder = 0;
++  // SKY: diagnostics, 1 = one SSTRE_SKY line per second (storm blendings, sky draws, exposure state)
++  INDEX srt_iSkyDebug = 0;
+   INDEX srt_iTranslucentModelMode = 1;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h b/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
+index dfb4e6c3fb4694a4c785d0454504cb099b9574cd..3754d681d96dfcf03c5d55c5938e24441f1950b9 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTObjects.h
+@@ -121,6 +121,10 @@ struct CBrushGeometry : public CAbstractGeometry
+ 
+   bool                noMediaChangeOnRefraction;
+ 
++  // SKY: the SE polygon is a translucent portal (BPOF_TRANSLUCENT); SE draws such background polygons
++  // after the opaque ones, sorted back to front, without depth write
++  bool                isTranslucentPolygon = false;
++
+ public:
+   static uint64_t GetBrushUniqueID(ULONG entityID, uint32_t brushPartIndex);
+   uint64_t GetUniqueID() const override;
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.cpp b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+index 2165dbe4967213d5abe7158c0aa5eba4c052610c..283030de01346abbeb9163b185cc8e07dacb7330 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.cpp
+@@ -22,6 +22,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include <Engine/Base/Shell.h>
+ #include <Engine/World/World.h>
+ #include <Engine/World/WorldSettings.h>
++#include <Engine/Base/Timer.h>
+ #include <Engine/Light/LightSource.h>
+ 
+ #include <Engine/Templates/DynamicContainer.cpp>
+@@ -571,6 +572,11 @@ void SSRT::Scene::ProcessDynamicGeometry()
+     return;
+   }
+ 
++  // SKY: SE background order (Render.cpp DrawToScreen) when srt_iSkyLayerOrder > 0: opaque background
++  // polygons and models, then translucent background polygons far to near, then background particles
++  const bool bSkyOrder = _srtGlobals.srt_iSkyLayerOrder > 0;
++  pSceneBrushes->BeginSkyFrame(GetBackgroundViewerPosition());
++
+   FOREACHINDYNAMICCONTAINER(pWorld->wo_cenEntities, CEntity, iten)
+   {
+     // always update background
+@@ -583,11 +589,17 @@ void SSRT::Scene::ProcessDynamicGeometry()
+       else if (iten->en_RenderType == CEntity::RT_MODEL)
+       {
+         RT_AddModelEntity(iten, this);
+-        RT_AddParticlesForEntity(iten, this);
++        if (!bSkyOrder)
++        {
++          RT_AddParticlesForEntity(iten, this);
++        }
+       }
+       else if (iten->en_RenderType == CEntity::RT_EDITORMODEL)
+       {
+-        RT_AddParticlesForEntity(iten, this);
++        if (!bSkyOrder)
++        {
++          RT_AddParticlesForEntity(iten, this);
++        }
+       }
+     }
+ 
+@@ -601,6 +613,23 @@ void SSRT::Scene::ProcessDynamicGeometry()
+     }
+   }
+ 
++  // translucent background parts kept by SceneBrushes (none when srt_iSkyLayerOrder is 0)
++  pSceneBrushes->FlushDeferredSky();
++
++  if (bSkyOrder)
++  {
++    FOREACHINDYNAMICCONTAINER(pWorld->wo_cenEntities, CEntity, itbcg)
++    {
++      if ((itbcg->en_ulFlags & ENF_BACKGROUND) &&
++          (itbcg->en_RenderType == CEntity::RT_MODEL || itbcg->en_RenderType == CEntity::RT_EDITORMODEL))
++      {
++        RT_AddParticlesForEntity(itbcg, this);
++      }
++    }
++  }
++
++  PrintSkyDebug();
++
+   RT_AddModelEntitiesAroundViewer(this);
+   RT_AddPotentialLightSources(this);
+ 
+@@ -666,4 +695,52 @@ const FLOAT3D &SSRT::Scene::GetCameraPosition() const
+ const FLOATmatrix3D &SSRT::Scene::GetCameraRotation() const
+ {
+   return cameraRotation;
+-}
+\ No newline at end of file
++}
++
++// SKY: srt_iSkyDebug 1 = one line per second of real time with the storm blendings, the RT sun/sky
++// multipliers, the exposure range sent to RTGL1 and the sky draws of the previous frame
++void SSRT::Scene::PrintSkyDebug() const
++{
++  if (_srtGlobals.srt_iSkyDebug <= 0)
++  {
++    return;
++  }
++
++  static double dLast = -1.0;
++  const double dNow = _pTimer->GetHighPrecisionTimer().GetSeconds();
++  if (dLast >= 0.0 && dNow - dLast < 1.0)
++  {
++    return;
++  }
++  dLast = dNow;
++
++  const COLOR col8 = pWorld->wo_atbTextureBlendings[8].tb_colMultiply;
++  const COLOR col9 = pWorld->wo_atbTextureBlendings[9].tb_colMultiply;
++  const SceneBrushes::SkyStats &st = pSceneBrushes->GetLastSkyStats();
++  const CEntity *penBcg = pWorld->GetBackgroundViewer();
++  const FLOAT3D vBcg = GetBackgroundViewerPosition();
++
++  float fMin = _srtGlobals.srt_fTonemappingMinLogLuminance, fMax = _srtGlobals.srt_fTonemappingMaxLogLuminance;
++  if (_srtGlobals.srt_iExposureMode == 1)
++  {
++    fMin = fMax = _srtGlobals.srt_fExposureFixed;
++  }
++  else if (_srtGlobals.srt_iExposureMode == 2)
++  {
++    const float w = _srtGlobals.srt_fExposureClamp > 0.0f ? _srtGlobals.srt_fExposureClamp : 0.0f;
++    fMin = _srtGlobals.srt_fExposureFixed - w;
++    fMax = _srtGlobals.srt_fExposureFixed + w;
++  }
++
++  CPrintF("SSTRE_SKY t=%.2f tb8a=%d tb9=%02X%02X%02X shade=%.4f blendMode=%d sun=%.3f skyMul=%.3f exp=%d[%.2f,%.2f] "
++          "bcg=%d(%.0f,%.0f,%.0f) order=%d layers=%u verts=%u opq=%u trn=%u deferred=%u opqAfterTrn=%u cam=(%.1f,%.1f,%.1f)\n",
++          (float)_pTimer->GetLerpedCurrentTick(),
++          (int)((col8 & CT_AMASK) >> CT_ASHIFT),
++          (int)((col9 >> CT_RSHIFT) & 0xFF), (int)((col9 >> CT_GSHIFT) & 0xFF), (int)((col9 >> CT_BSHIFT) & 0xFF),
++          pCustomInfo->GetStormShadeScale(), (int)_srtGlobals.srt_iAnimatedBlendMode,
++          _srtGlobals.srt_fSunIntensity, pCustomInfo->GetSkyIntensity() * pCustomInfo->GetStormShadeScale() * _srtGlobals.srt_fFixSkyIntensityGlobal,
++          (int)_srtGlobals.srt_iExposureMode, fMin, fMax,
++          (int)(penBcg != nullptr), vBcg(1), vBcg(2), vBcg(3),
++          (int)_srtGlobals.srt_iSkyLayerOrder, st.layers, st.vertices, st.opaque, st.translucent, st.deferred, st.opaqueAfterTranslucent,
++          cameraPosition(1), cameraPosition(2), cameraPosition(3));
++}
+diff --git a/SamTFE/Sources/Engine/Raytracing/Scene.h b/SamTFE/Sources/Engine/Raytracing/Scene.h
+index 68e987f0e7239aa397f65b8b896b663227769632..d7635c4d861c0e79bb1e74265ae24faab676c28f 100644
+--- a/SamTFE/Sources/Engine/Raytracing/Scene.h
++++ b/SamTFE/Sources/Engine/Raytracing/Scene.h
+@@ -93,6 +93,8 @@ public:
+ private:
+   void ProcessBrushes();
+   void ProcessDynamicGeometry();
++  // SKY: srt_iSkyDebug diagnostics
++  void PrintSkyDebug() const;
+ 
+ private:
+   struct FlashlightState
+diff --git a/SamTFE/Sources/Engine/Raytracing/SceneBrushes.cpp b/SamTFE/Sources/Engine/Raytracing/SceneBrushes.cpp
+index 29d7a4b4934a4a22e8c17697f985d80e8e376d0a..b97c30a4eea99546bb7e77ef73f38a37fc503ebf 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SceneBrushes.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SceneBrushes.cpp
+@@ -17,6 +17,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include <Engine/Base/Console.h>
+ #include "SceneBrushes.h"
+ 
++#include <algorithm>
++
+ #include <Engine/World/World.h>
+ 
+ #include <Engine/Templates/DynamicContainer.cpp>
+@@ -212,6 +214,30 @@ void SSRT::SceneBrushes::RegisterBrush(const CBrushGeometry &brush)
+ 
+     Utils::CopyTransform(info.transform, brush);
+ 
++    // SKY (srt_iSkyLayerOrder 1): SE draws translucent background polygons after all opaque ones
++    // (CRenderer::DrawToScreen), so they are kept and uploaded in FlushDeferredSky
++    const bool deferPart = _srtGlobals.srt_iSkyLayerOrder > 0 && brush.isTranslucentPolygon;
++    float partDistance = 0.0f;
++    if (deferPart)
++    {
++      // distance of the part's centre from the background viewer, for the far-to-near order
++      FLOAT3D vSum(0, 0, 0);
++      const GFXVertex *pv = (const GFXVertex *)brush.vertices;
++      for (INDEX v = 0; v < (INDEX)brush.vertexCount; v++)
++      {
++        vSum += FLOAT3D(pv[v].x, pv[v].y, pv[v].z);
++      }
++      const FLOAT3D vCentre = vSum / (FLOAT)brush.vertexCount;
++      // same convention as Utils::CopyTransform: world = R * local + position
++      FLOAT3D vWorld;
++      for (int r = 0; r < 3; r++)
++      {
++        vWorld(r + 1) = brush.absRotation.matrix[r][0] * vCentre(1) + brush.absRotation.matrix[r][1] * vCentre(2) +
++                        brush.absRotation.matrix[r][2] * vCentre(3) + brush.absPosition(r + 1);
++      }
++      partDistance = (vWorld - skyViewerPosition).Length();
++    }
++
+     // draw each material layer separately (like in the original renderer)
+     for (uint32_t i = 0; i < sizeof(brush.textures) / sizeof(brush.textures[0]); i++)
+     {
+@@ -232,8 +258,40 @@ void SSRT::SceneBrushes::RegisterBrush(const CBrushGeometry &brush)
+       if (blendEnable)
+       {
+         info.pipelineState |= RG_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
++
++        // SKY: blended layers do not write depth in SE (translucent pass; the second and third layer
++        // of a polygon are drawn over the depth of its first layer)
++        if (_srtGlobals.srt_iSkyLayerOrder > 0)
++        {
++          info.pipelineState &= ~RG_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
++        }
+       }
+ 
++      // SKY: per-frame statistics (srt_iSkyDebug)
++      skyStats.layers++;
++      skyStats.vertices += brush.vertexCount;
++      if (brush.isTranslucentPolygon) { skyStats.translucent++; } else { skyStats.opaque++; }
++      if (!brush.isTranslucentPolygon && skyStats.uploadedTranslucent > 0) { skyStats.opaqueAfterTranslucent++; }
++
++      if (deferPart)
++      {
++        DeferredSkyLayer d;
++        d.info = info;
++        d.distance = partDistance;
++        d.order = (uint32_t)deferredSky.size();
++        const GFXVertex *v = (const GFXVertex *)brush.vertices;
++        d.vertices.assign(v, v + brush.vertexCount);
++        const GFXTexCoord *t = (const GFXTexCoord *)brush.texCoordLayers[i];
++        d.texCoords.assign(t, t + brush.vertexCount);
++        const INDEX *ind = (const INDEX *)brush.indices;
++        d.indices.assign(ind, ind + brush.indexCount);
++        deferredSky.push_back(std::move(d));
++        skyStats.deferred++;
++        continue;
++      }
++
++      if (brush.isTranslucentPolygon) { skyStats.uploadedTranslucent++; }
++
+       RgResult r = rgUploadRasterizedGeometry(instance, &info, nullptr, nullptr);
+       RG_CHECKERROR(r);
+     }
+@@ -597,3 +655,56 @@ void SSRT::SceneBrushes::ResetOnGameStop()
+ {
+   bRefreshMovableStates = true;
+ }
++
++void SSRT::SceneBrushes::BeginSkyFrame(const FLOAT3D &vSkyViewerPosition)
++{
++  skyViewerPosition = vSkyViewerPosition;
++  lastSkyStats = skyStats;
++  skyStats = {};
++}
++
++// SKY: SE order for the translucent background polygons (Render.cpp DrawToScreen: opaque background,
++// background models, then the translucent background polygons sorted back to front, depth write off)
++void SSRT::SceneBrushes::FlushDeferredSky()
++{
++  if (deferredSky.empty())
++  {
++    return;
++  }
++
++  std::stable_sort(deferredSky.begin(), deferredSky.end(), [] (const DeferredSkyLayer &a, const DeferredSkyLayer &b)
++  {
++    return a.distance > b.distance;
++  });
++
++  for (DeferredSkyLayer &d : deferredSky)
++  {
++    RgRasterizedGeometryVertexArrays vertInfo = {};
++    vertInfo.pVertexData = d.vertices.data();
++    vertInfo.pTexCoordData = d.texCoords.data();
++    vertInfo.pColorData = nullptr;
++    vertInfo.vertexStride = sizeof(GFXVertex);
++    vertInfo.texCoordStride = sizeof(GFXTexCoord);
++    vertInfo.colorStride = sizeof(GFXColor);
++
++    RgRasterizedGeometryUploadInfo info = d.info;
++    info.vertexCount = (uint32_t)d.vertices.size();
++    info.pArrays = &vertInfo;
++    info.pStructs = nullptr;
++    info.indexCount = (uint32_t)d.indices.size();
++    info.pIndexData = d.indices.data();
++    info.pipelineState &= ~RG_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
++
++    RgResult r = rgUploadRasterizedGeometry(instance, &info, nullptr, nullptr);
++    RG_CHECKERROR(r);
++
++    skyStats.uploadedTranslucent++;
++  }
++
++  deferredSky.clear();
++}
++
++const SSRT::SceneBrushes::SkyStats &SSRT::SceneBrushes::GetLastSkyStats() const
++{
++  return lastSkyStats;
++}
+diff --git a/SamTFE/Sources/Engine/Raytracing/SceneBrushes.h b/SamTFE/Sources/Engine/Raytracing/SceneBrushes.h
+index 448a882cfb328235bfe0662c43dd6c6cb24d85da..c3c4e494cef96481beadab38141a6fd6c1530209 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SceneBrushes.h
++++ b/SamTFE/Sources/Engine/Raytracing/SceneBrushes.h
+@@ -47,6 +47,22 @@ public:
+   // FXT: upload the rasterized translucent parts of the brushes updated this frame
+   void UploadRasterizedTranslucent();
+ 
++  // SKY: per-frame sky statistics; translucent background parts deferred for srt_iSkyLayerOrder
++  struct SkyStats
++  {
++    uint32_t layers = 0;
++    uint32_t vertices = 0;
++    uint32_t opaque = 0;
++    uint32_t translucent = 0;
++    uint32_t deferred = 0;
++    uint32_t uploadedTranslucent = 0;
++    // opaque sky layers uploaded after a translucent one (they can be hidden by its depth)
++    uint32_t opaqueAfterTranslucent = 0;
++  };
++  void BeginSkyFrame(const FLOAT3D &vSkyViewerPosition);
++  void FlushDeferredSky();
++  const SkyStats &GetLastSkyStats() const;
++
+   void ResetOnGameStop();
+ 
+   // Report geometry that did not fit into the RTGL1 static budget
+@@ -121,6 +137,21 @@ private:
+   // Used for updating dynamic texture coordinates on brushes.
+   std::map<ULONG, std::vector<BrushPartGeometryIndex>> entitiesWithDynamicTexCoords;
+ 
++  // SKY: translucent background layers kept until all opaque ones are uploaded
++  struct DeferredSkyLayer
++  {
++    RgRasterizedGeometryUploadInfo info = {};
++    std::vector<GFXVertex>   vertices;
++    std::vector<GFXTexCoord> texCoords;
++    std::vector<INDEX>       indices;
++    float                    distance = 0.0f;
++    uint32_t                 order = 0;
++  };
++  std::vector<DeferredSkyLayer>           deferredSky;
++  FLOAT3D                                 skyViewerPosition = FLOAT3D(0, 0, 0);
++  SkyStats                                skyStats;
++  SkyStats                                lastSkyStats;
++
+   // Rasterized brushes should be sent to rendering each frame
+   std::set<ULONG>                         entityIsRasterizedBrush;
+ };
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp b/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp
+index 991be0196759e89daf18f1c524aba5f9257ccf12..57e0e9eb42bc3c3704aecb294bf382441f3e570a 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTBrushes.cpp
+@@ -382,6 +382,7 @@ static void RT_FlushBrushInfo(CEntity *penBrush, uint32_t brushPartIndex, const
+   brushInfo.isSky = isSky;
+   
+   brushInfo.isRasterized = isRasterized;
++  brushInfo.isTranslucentPolygon = (f.polygonFlags & BPOF_TRANSLUCENT) != 0;
+ 
+   if (isSky)
+   {
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index e2630b973501b234c031ec0a96cc32e36121d057..024985a6900754260502543a73d8b12bb9b22519 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -78,6 +78,8 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentBrushMode;", &_srtGlobals.srt_iTranslucentBrushMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iAdditiveEffectMode;", &_srtGlobals.srt_iAdditiveEffectMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iAnimatedBlendMode;", &_srtGlobals.srt_iAnimatedBlendMode);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iSkyLayerOrder;", &_srtGlobals.srt_iSkyLayerOrder);
++  _pShell->DeclareSymbol("           user INDEX srt_iSkyDebug;", &_srtGlobals.srt_iSkyDebug);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iTranslucentModelMode;", &_srtGlobals.srt_iTranslucentModelMode);
+   _pShell->DeclareSymbol("persistent user INDEX srt_iEffectModelShading;", &_srtGlobals.srt_iEffectModelShading);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bTexturesOriginalSRGB;", &_srtGlobals.srt_bTexturesOriginalSRGB);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 9665334955c7a2f59abebf13a57a3259f670ff10..00301ea98cd0991b53d915a2358d3024a012b493 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -51,6 +51,11 @@ struct SSRTGlobals
+   // per-vertex as in RenderModel_View) to non-fullbright rasterized model surfaces, as raster does
+   INDEX srt_iEffectModelShading = 1;
+   INDEX srt_iAnimatedBlendMode = 1;
++  // SKY: 0 = Serious-Engine-RT order (sky layers in batch order, all with depth write); 1 = SE order:
++  // opaque background polygons first, translucent ones after them, far to near, blended layers without depth write
++  INDEX srt_iSkyLayerOrder = 0;
++  // SKY: diagnostics, 1 = one SSTRE_SKY line per second (storm blendings, sky draws, exposure state)
++  INDEX srt_iSkyDebug = 0;
+   INDEX srt_iTranslucentModelMode = 1;
+   INDEX srt_bTexturesOriginalSRGB = 1;
+   INDEX srt_bEnableViewerShadows = 1;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h b/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
+index dfb4e6c3fb4694a4c785d0454504cb099b9574cd..3754d681d96dfcf03c5d55c5938e24441f1950b9 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTObjects.h
+@@ -121,6 +121,10 @@ struct CBrushGeometry : public CAbstractGeometry
+ 
+   bool                noMediaChangeOnRefraction;
+ 
++  // SKY: the SE polygon is a translucent portal (BPOF_TRANSLUCENT); SE draws such background polygons
++  // after the opaque ones, sorted back to front, without depth write
++  bool                isTranslucentPolygon = false;
++
+ public:
+   static uint64_t GetBrushUniqueID(ULONG entityID, uint32_t brushPartIndex);
+   uint64_t GetUniqueID() const override;
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.cpp b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+index 2165dbe4967213d5abe7158c0aa5eba4c052610c..283030de01346abbeb9163b185cc8e07dacb7330 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.cpp
+@@ -22,6 +22,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include <Engine/Base/Shell.h>
+ #include <Engine/World/World.h>
+ #include <Engine/World/WorldSettings.h>
++#include <Engine/Base/Timer.h>
+ #include <Engine/Light/LightSource.h>
+ 
+ #include <Engine/Templates/DynamicContainer.cpp>
+@@ -571,6 +572,11 @@ void SSRT::Scene::ProcessDynamicGeometry()
+     return;
+   }
+ 
++  // SKY: SE background order (Render.cpp DrawToScreen) when srt_iSkyLayerOrder > 0: opaque background
++  // polygons and models, then translucent background polygons far to near, then background particles
++  const bool bSkyOrder = _srtGlobals.srt_iSkyLayerOrder > 0;
++  pSceneBrushes->BeginSkyFrame(GetBackgroundViewerPosition());
++
+   FOREACHINDYNAMICCONTAINER(pWorld->wo_cenEntities, CEntity, iten)
+   {
+     // always update background
+@@ -583,11 +589,17 @@ void SSRT::Scene::ProcessDynamicGeometry()
+       else if (iten->en_RenderType == CEntity::RT_MODEL)
+       {
+         RT_AddModelEntity(iten, this);
+-        RT_AddParticlesForEntity(iten, this);
++        if (!bSkyOrder)
++        {
++          RT_AddParticlesForEntity(iten, this);
++        }
+       }
+       else if (iten->en_RenderType == CEntity::RT_EDITORMODEL)
+       {
+-        RT_AddParticlesForEntity(iten, this);
++        if (!bSkyOrder)
++        {
++          RT_AddParticlesForEntity(iten, this);
++        }
+       }
+     }
+ 
+@@ -601,6 +613,23 @@ void SSRT::Scene::ProcessDynamicGeometry()
+     }
+   }
+ 
++  // translucent background parts kept by SceneBrushes (none when srt_iSkyLayerOrder is 0)
++  pSceneBrushes->FlushDeferredSky();
++
++  if (bSkyOrder)
++  {
++    FOREACHINDYNAMICCONTAINER(pWorld->wo_cenEntities, CEntity, itbcg)
++    {
++      if ((itbcg->en_ulFlags & ENF_BACKGROUND) &&
++          (itbcg->en_RenderType == CEntity::RT_MODEL || itbcg->en_RenderType == CEntity::RT_EDITORMODEL))
++      {
++        RT_AddParticlesForEntity(itbcg, this);
++      }
++    }
++  }
++
++  PrintSkyDebug();
++
+   RT_AddModelEntitiesAroundViewer(this);
+   RT_AddPotentialLightSources(this);
+ 
+@@ -666,4 +695,52 @@ const FLOAT3D &SSRT::Scene::GetCameraPosition() const
+ const FLOATmatrix3D &SSRT::Scene::GetCameraRotation() const
+ {
+   return cameraRotation;
+-}
+\ No newline at end of file
++}
++
++// SKY: srt_iSkyDebug 1 = one line per second of real time with the storm blendings, the RT sun/sky
++// multipliers, the exposure range sent to RTGL1 and the sky draws of the previous frame
++void SSRT::Scene::PrintSkyDebug() const
++{
++  if (_srtGlobals.srt_iSkyDebug <= 0)
++  {
++    return;
++  }
++
++  static double dLast = -1.0;
++  const double dNow = _pTimer->GetHighPrecisionTimer().GetSeconds();
++  if (dLast >= 0.0 && dNow - dLast < 1.0)
++  {
++    return;
++  }
++  dLast = dNow;
++
++  const COLOR col8 = pWorld->wo_atbTextureBlendings[8].tb_colMultiply;
++  const COLOR col9 = pWorld->wo_atbTextureBlendings[9].tb_colMultiply;
++  const SceneBrushes::SkyStats &st = pSceneBrushes->GetLastSkyStats();
++  const CEntity *penBcg = pWorld->GetBackgroundViewer();
++  const FLOAT3D vBcg = GetBackgroundViewerPosition();
++
++  float fMin = _srtGlobals.srt_fTonemappingMinLogLuminance, fMax = _srtGlobals.srt_fTonemappingMaxLogLuminance;
++  if (_srtGlobals.srt_iExposureMode == 1)
++  {
++    fMin = fMax = _srtGlobals.srt_fExposureFixed;
++  }
++  else if (_srtGlobals.srt_iExposureMode == 2)
++  {
++    const float w = _srtGlobals.srt_fExposureClamp > 0.0f ? _srtGlobals.srt_fExposureClamp : 0.0f;
++    fMin = _srtGlobals.srt_fExposureFixed - w;
++    fMax = _srtGlobals.srt_fExposureFixed + w;
++  }
++
++  CPrintF("SSTRE_SKY t=%.2f tb8a=%d tb9=%02X%02X%02X shade=%.4f blendMode=%d sun=%.3f skyMul=%.3f exp=%d[%.2f,%.2f] "
++          "bcg=%d(%.0f,%.0f,%.0f) order=%d layers=%u verts=%u opq=%u trn=%u deferred=%u opqAfterTrn=%u cam=(%.1f,%.1f,%.1f)\n",
++          (float)_pTimer->GetLerpedCurrentTick(),
++          (int)((col8 & CT_AMASK) >> CT_ASHIFT),
++          (int)((col9 >> CT_RSHIFT) & 0xFF), (int)((col9 >> CT_GSHIFT) & 0xFF), (int)((col9 >> CT_BSHIFT) & 0xFF),
++          pCustomInfo->GetStormShadeScale(), (int)_srtGlobals.srt_iAnimatedBlendMode,
++          _srtGlobals.srt_fSunIntensity, pCustomInfo->GetSkyIntensity() * pCustomInfo->GetStormShadeScale() * _srtGlobals.srt_fFixSkyIntensityGlobal,
++          (int)_srtGlobals.srt_iExposureMode, fMin, fMax,
++          (int)(penBcg != nullptr), vBcg(1), vBcg(2), vBcg(3),
++          (int)_srtGlobals.srt_iSkyLayerOrder, st.layers, st.vertices, st.opaque, st.translucent, st.deferred, st.opaqueAfterTranslucent,
++          cameraPosition(1), cameraPosition(2), cameraPosition(3));
++}
+diff --git a/SamTSE/Sources/Engine/Raytracing/Scene.h b/SamTSE/Sources/Engine/Raytracing/Scene.h
+index 68e987f0e7239aa397f65b8b896b663227769632..d7635c4d861c0e79bb1e74265ae24faab676c28f 100644
+--- a/SamTSE/Sources/Engine/Raytracing/Scene.h
++++ b/SamTSE/Sources/Engine/Raytracing/Scene.h
+@@ -93,6 +93,8 @@ public:
+ private:
+   void ProcessBrushes();
+   void ProcessDynamicGeometry();
++  // SKY: srt_iSkyDebug diagnostics
++  void PrintSkyDebug() const;
+ 
+ private:
+   struct FlashlightState
+diff --git a/SamTSE/Sources/Engine/Raytracing/SceneBrushes.cpp b/SamTSE/Sources/Engine/Raytracing/SceneBrushes.cpp
+index 29d7a4b4934a4a22e8c17697f985d80e8e376d0a..b97c30a4eea99546bb7e77ef73f38a37fc503ebf 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SceneBrushes.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SceneBrushes.cpp
+@@ -17,6 +17,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include <Engine/Base/Console.h>
+ #include "SceneBrushes.h"
+ 
++#include <algorithm>
++
+ #include <Engine/World/World.h>
+ 
+ #include <Engine/Templates/DynamicContainer.cpp>
+@@ -212,6 +214,30 @@ void SSRT::SceneBrushes::RegisterBrush(const CBrushGeometry &brush)
+ 
+     Utils::CopyTransform(info.transform, brush);
+ 
++    // SKY (srt_iSkyLayerOrder 1): SE draws translucent background polygons after all opaque ones
++    // (CRenderer::DrawToScreen), so they are kept and uploaded in FlushDeferredSky
++    const bool deferPart = _srtGlobals.srt_iSkyLayerOrder > 0 && brush.isTranslucentPolygon;
++    float partDistance = 0.0f;
++    if (deferPart)
++    {
++      // distance of the part's centre from the background viewer, for the far-to-near order
++      FLOAT3D vSum(0, 0, 0);
++      const GFXVertex *pv = (const GFXVertex *)brush.vertices;
++      for (INDEX v = 0; v < (INDEX)brush.vertexCount; v++)
++      {
++        vSum += FLOAT3D(pv[v].x, pv[v].y, pv[v].z);
++      }
++      const FLOAT3D vCentre = vSum / (FLOAT)brush.vertexCount;
++      // same convention as Utils::CopyTransform: world = R * local + position
++      FLOAT3D vWorld;
++      for (int r = 0; r < 3; r++)
++      {
++        vWorld(r + 1) = brush.absRotation.matrix[r][0] * vCentre(1) + brush.absRotation.matrix[r][1] * vCentre(2) +
++                        brush.absRotation.matrix[r][2] * vCentre(3) + brush.absPosition(r + 1);
++      }
++      partDistance = (vWorld - skyViewerPosition).Length();
++    }
++
+     // draw each material layer separately (like in the original renderer)
+     for (uint32_t i = 0; i < sizeof(brush.textures) / sizeof(brush.textures[0]); i++)
+     {
+@@ -232,8 +258,40 @@ void SSRT::SceneBrushes::RegisterBrush(const CBrushGeometry &brush)
+       if (blendEnable)
+       {
+         info.pipelineState |= RG_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
++
++        // SKY: blended layers do not write depth in SE (translucent pass; the second and third layer
++        // of a polygon are drawn over the depth of its first layer)
++        if (_srtGlobals.srt_iSkyLayerOrder > 0)
++        {
++          info.pipelineState &= ~RG_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
++        }
+       }
+ 
++      // SKY: per-frame statistics (srt_iSkyDebug)
++      skyStats.layers++;
++      skyStats.vertices += brush.vertexCount;
++      if (brush.isTranslucentPolygon) { skyStats.translucent++; } else { skyStats.opaque++; }
++      if (!brush.isTranslucentPolygon && skyStats.uploadedTranslucent > 0) { skyStats.opaqueAfterTranslucent++; }
++
++      if (deferPart)
++      {
++        DeferredSkyLayer d;
++        d.info = info;
++        d.distance = partDistance;
++        d.order = (uint32_t)deferredSky.size();
++        const GFXVertex *v = (const GFXVertex *)brush.vertices;
++        d.vertices.assign(v, v + brush.vertexCount);
++        const GFXTexCoord *t = (const GFXTexCoord *)brush.texCoordLayers[i];
++        d.texCoords.assign(t, t + brush.vertexCount);
++        const INDEX *ind = (const INDEX *)brush.indices;
++        d.indices.assign(ind, ind + brush.indexCount);
++        deferredSky.push_back(std::move(d));
++        skyStats.deferred++;
++        continue;
++      }
++
++      if (brush.isTranslucentPolygon) { skyStats.uploadedTranslucent++; }
++
+       RgResult r = rgUploadRasterizedGeometry(instance, &info, nullptr, nullptr);
+       RG_CHECKERROR(r);
+     }
+@@ -597,3 +655,56 @@ void SSRT::SceneBrushes::ResetOnGameStop()
+ {
+   bRefreshMovableStates = true;
+ }
++
++void SSRT::SceneBrushes::BeginSkyFrame(const FLOAT3D &vSkyViewerPosition)
++{
++  skyViewerPosition = vSkyViewerPosition;
++  lastSkyStats = skyStats;
++  skyStats = {};
++}
++
++// SKY: SE order for the translucent background polygons (Render.cpp DrawToScreen: opaque background,
++// background models, then the translucent background polygons sorted back to front, depth write off)
++void SSRT::SceneBrushes::FlushDeferredSky()
++{
++  if (deferredSky.empty())
++  {
++    return;
++  }
++
++  std::stable_sort(deferredSky.begin(), deferredSky.end(), [] (const DeferredSkyLayer &a, const DeferredSkyLayer &b)
++  {
++    return a.distance > b.distance;
++  });
++
++  for (DeferredSkyLayer &d : deferredSky)
++  {
++    RgRasterizedGeometryVertexArrays vertInfo = {};
++    vertInfo.pVertexData = d.vertices.data();
++    vertInfo.pTexCoordData = d.texCoords.data();
++    vertInfo.pColorData = nullptr;
++    vertInfo.vertexStride = sizeof(GFXVertex);
++    vertInfo.texCoordStride = sizeof(GFXTexCoord);
++    vertInfo.colorStride = sizeof(GFXColor);
++
++    RgRasterizedGeometryUploadInfo info = d.info;
++    info.vertexCount = (uint32_t)d.vertices.size();
++    info.pArrays = &vertInfo;
++    info.pStructs = nullptr;
++    info.indexCount = (uint32_t)d.indices.size();
++    info.pIndexData = d.indices.data();
++    info.pipelineState &= ~RG_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
++
++    RgResult r = rgUploadRasterizedGeometry(instance, &info, nullptr, nullptr);
++    RG_CHECKERROR(r);
++
++    skyStats.uploadedTranslucent++;
++  }
++
++  deferredSky.clear();
++}
++
++const SSRT::SceneBrushes::SkyStats &SSRT::SceneBrushes::GetLastSkyStats() const
++{
++  return lastSkyStats;
++}
+diff --git a/SamTSE/Sources/Engine/Raytracing/SceneBrushes.h b/SamTSE/Sources/Engine/Raytracing/SceneBrushes.h
+index 448a882cfb328235bfe0662c43dd6c6cb24d85da..c3c4e494cef96481beadab38141a6fd6c1530209 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SceneBrushes.h
++++ b/SamTSE/Sources/Engine/Raytracing/SceneBrushes.h
+@@ -47,6 +47,22 @@ public:
+   // FXT: upload the rasterized translucent parts of the brushes updated this frame
+   void UploadRasterizedTranslucent();
+ 
++  // SKY: per-frame sky statistics; translucent background parts deferred for srt_iSkyLayerOrder
++  struct SkyStats
++  {
++    uint32_t layers = 0;
++    uint32_t vertices = 0;
++    uint32_t opaque = 0;
++    uint32_t translucent = 0;
++    uint32_t deferred = 0;
++    uint32_t uploadedTranslucent = 0;
++    // opaque sky layers uploaded after a translucent one (they can be hidden by its depth)
++    uint32_t opaqueAfterTranslucent = 0;
++  };
++  void BeginSkyFrame(const FLOAT3D &vSkyViewerPosition);
++  void FlushDeferredSky();
++  const SkyStats &GetLastSkyStats() const;
++
+   void ResetOnGameStop();
+ 
+   // Report geometry that did not fit into the RTGL1 static budget
+@@ -121,6 +137,21 @@ private:
+   // Used for updating dynamic texture coordinates on brushes.
+   std::map<ULONG, std::vector<BrushPartGeometryIndex>> entitiesWithDynamicTexCoords;
+ 
++  // SKY: translucent background layers kept until all opaque ones are uploaded
++  struct DeferredSkyLayer
++  {
++    RgRasterizedGeometryUploadInfo info = {};
++    std::vector<GFXVertex>   vertices;
++    std::vector<GFXTexCoord> texCoords;
++    std::vector<INDEX>       indices;
++    float                    distance = 0.0f;
++    uint32_t                 order = 0;
++  };
++  std::vector<DeferredSkyLayer>           deferredSky;
++  FLOAT3D                                 skyViewerPosition = FLOAT3D(0, 0, 0);
++  SkyStats                                skyStats;
++  SkyStats                                lastSkyStats;
++
+   // Rasterized brushes should be sent to rendering each frame
+   std::set<ULONG>                         entityIsRasterizedBrush;
+ };

@@ -1,0 +1,430 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sun, 29 Nov 2026 16:03:31 +0100
+Subject: [PATCH] fix(rt,viewmodel): optional viewmodel fit inside a safe
+ radius of the eye (tfe,tse)
+
+The RT viewmodel projection keeps the weapon real geometry in the world,
+k times closer than the unmodified weapon only, so walls at oblique
+angles, corners and steps nearer than the weapon still hide parts of it
+(EXP-026b, owner #28). srt_iViewmodelFit = 1 lowers the uniform scale
+(the srt_fViewmodelDepthScale mechanism: every vertex stays on its camera
+ray, image unchanged) until the whole weapon lies within
+srt_fViewmodelSafeRadius (0.35 m) of the eye, i.e. inside the player's
+collision volume, where static brushes cannot be.
+
+- The bound per weapon model is a max-hold of the measured eye distance
+  of the uploaded (front-clipped) parts at scale 1, seeded from the main
+  model's all-frames bounding box, so the scale does not pulse with the
+  animation; attachments enter from the next frame.
+- srt_bViewmodelStats (not saved) prints k, bound and scale once a second.
+- Default 0 (preview3 behaviour); the ON default is a separate commit.
+
+(from m01/wpn2 c0f3db9c)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/RTModels.cpp | 93 ++++++++++++++++++-
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     |  6 ++
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  5 +
+ SamTSE/Sources/Engine/Raytracing/RTModels.cpp | 93 ++++++++++++++++++-
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     |  6 ++
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  5 +
+ 6 files changed, 204 insertions(+), 4 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+index 120d03cb4c7c6b23339c0d0e1933df013fba6ebe..b7a9df5acf775b7f4d31e65cbe741eac678886f0 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -31,6 +31,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include "SSRTGlobals.h"
+ 
+ #include <vector>
++#include <map>
+ 
+ 
+ 
+@@ -261,6 +262,9 @@ static void RT_PrepareRotation(const CRenderModel &rm, const FLOAT3D &viewerPos,
+ // srt_fViewmodelDepthScale (pulls the weapon towards the camera, image unchanged).
+ // Geometry nearer than the weapon's front clip is clipped away, like in raster.
+ // Normals are kept as for the unmodified weapon, so shading does not change.
++// Viewmodel fit (srt_iViewmodelFit): the uniform scale is lowered so that the whole weapon
++// lies within srt_fViewmodelSafeRadius of the eye, inside the player's collision volume,
++// so it cannot intersect static world geometry at any angle (image unchanged, see EXP-026b).
+ struct RT_ViewmodelState
+ {
+   bool          active;
+@@ -270,9 +274,16 @@ struct RT_ViewmodelState
+   bool          orientNormals;  // flip generated face normals towards the authored normals
+   FLOAT3D       camPos;
+   FLOATmatrix3D camRot;   // columns are camera axes in world space
++  FLOAT         invK;       // 1/k of the projection mapping (1 if the projection is off)
++  FLOAT         measuredR;  // largest eye distance of the uploaded parts at scale 1 (this model)
++  bool          measure;    // the projection mapping is active, so measuredR is valid
+ };
+ static RT_ViewmodelState RT_Viewmodel = {};
+ 
++// largest eye distance at scale 1 seen so far per weapon model (max-hold, so the scale
++// does not pulse with the animation); seeded from the all-frames bounding box
++static std::map<const void *, FLOAT> RT_mapViewmodelBound;
++
+ static std::vector<FLOAT3D>     RT_avViewmodelPos;
+ static std::vector<FLOAT3D>     RT_avViewmodelNor;
+ static std::vector<GFXTexCoord> RT_atexViewmodel;
+@@ -435,6 +446,9 @@ static bool RT_ApplyViewmodelProjection(SSRT::CModelGeometry &g, const GFXNormal
+   for (INDEX i = 0; i < ctOut; i++)
+   {
+     const FLOAT3D &pc = RT_avViewmodelPos[i];
++    // viewmodel fit: eye distance of this vertex at scale 1
++    const FLOAT3D m1(pc(1), pc(2), pc(3) * s.invK);
++    RT_Viewmodel.measuredR = Max(RT_Viewmodel.measuredR, (FLOAT)m1.Length());
+     const FLOAT3D q(pc(1) * s.lateralScale, pc(2) * s.lateralScale, pc(3) * s.depthScale);
+     const FLOAT3D w = RT_MulMV(s.camRot, q);
+     GFXVertex &v = RT_avtxViewmodel[i];
+@@ -1480,6 +1494,45 @@ void RT_AddModelEntity(CEntity *penModel, SSRT::Scene *pScene)
+ }
+ 
+ 
++// SSTRE: viewmodel fit. Returns the eye distance bound of the weapon at scale 1:
++// the max-hold of the measured parts if this model was drawn before, otherwise the
++// all-frames bounding box of the main model (attachments are added once measured).
++// rm holds the model placement relative to the camera at this point.
++static FLOAT RT_ViewmodelFitBound(CModelObject &mo, const CRenderModel &rm, FLOAT invK)
++{
++  const void *key = mo.GetData();
++  auto it = RT_mapViewmodelBound.find(key);
++  if (it != RT_mapViewmodelBound.end())
++  {
++    return it->second;
++  }
++
++  FLOATaabbox3D bb;
++  mo.GetAllFramesBBox(bb);
++  const FLOAT3D vMin = bb.Min(), vMax = bb.Max();
++  FLOAT fBound = 0.0f;
++  for (INDEX c = 0; c < 8; c++)
++  {
++    FLOAT3D p((c & 1) ? vMax(1) : vMin(1), (c & 2) ? vMax(2) : vMin(2), (c & 4) ? vMax(3) : vMin(3));
++    p(1) *= mo.mo_Stretch(1); p(2) *= mo.mo_Stretch(2); p(3) *= mo.mo_Stretch(3);
++    const FLOAT3D pc = RT_MulMV(rm.rm_mObjectRotation, p) + rm.rm_vObjectPosition;
++    const FLOAT3D m1(pc(1), pc(2), pc(3) * invK);
++    fBound = Max(fBound, (FLOAT)m1.Length());
++  }
++  RT_mapViewmodelBound[key] = fBound;
++  return fBound;
++}
++
++static void RT_ViewmodelFitUpdate(CModelObject &mo)
++{
++  if (!RT_Viewmodel.measure || RT_Viewmodel.measuredR <= 0.0f)
++  {
++    return;
++  }
++  FLOAT &fBound = RT_mapViewmodelBound[mo.GetData()];
++  fBound = Max(fBound, RT_Viewmodel.measuredR);
++}
++
+ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId, FLOAT fovH, FLOAT nearClip, SSRT::Scene *scene)
+ {
+   // SSTRE: viewmodel projection, see RT_ApplyViewmodelProjection
+@@ -1487,6 +1540,9 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+   RT_Viewmodel.lateralScale = 1.0f;
+   RT_Viewmodel.depthScale = 1.0f;
+   RT_Viewmodel.nearClip = 0.0f;
++  RT_Viewmodel.invK = 1.0f;
++  RT_Viewmodel.measuredR = 0.0f;
++  RT_Viewmodel.measure = false;
+   RT_Viewmodel.orientNormals = !!_srtGlobals.srt_bWeaponNormalsOriented;
+   RT_Viewmodel.camPos = scene->GetCameraPosition();
+   RT_Viewmodel.camRot = scene->GetCameraRotation();
+@@ -1495,10 +1551,40 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+   {
+     const FLOAT k = tanf(RadAngle(fWorldFOV * 0.5f)) / tanf(RadAngle(fovH * 0.5f));
+     const FLOAT u = Clamp(_srtGlobals.srt_fViewmodelDepthScale, 0.05f, 1.0f);
+-    RT_Viewmodel.lateralScale = u;
+-    RT_Viewmodel.depthScale = u / k;
++    FLOAT uEff = u;
++    FLOAT fBound = 0.0f;
++    if (_srtGlobals.srt_iViewmodelFit > 0 || _srtGlobals.srt_bViewmodelStats)
++    {
++      fBound = RT_ViewmodelFitBound(*mo, *rm, 1.0f / k);
++    }
++    if (_srtGlobals.srt_iViewmodelFit > 0)
++    {
++      // lower the uniform scale until the whole weapon lies within the safe radius
++      const FLOAT fSafe = Clamp(_srtGlobals.srt_fViewmodelSafeRadius, 0.05f, 2.0f);
++      if (fBound * uEff > fSafe)
++      {
++        uEff = Max(fSafe / fBound, 0.05f);
++      }
++    }
++    RT_Viewmodel.invK = 1.0f / k;
++    RT_Viewmodel.measure = true;
++    RT_Viewmodel.lateralScale = uEff;
++    RT_Viewmodel.depthScale = uEff / k;
+     RT_Viewmodel.nearClip = _srtGlobals.srt_bViewmodelNearClip ? Max(nearClip, 0.0f) : 0.0f;
+     RT_Viewmodel.active = true;
++
++    if (_srtGlobals.srt_bViewmodelStats)
++    {
++      static TIME tmLastStats = -1.0f;
++      const TIME tmNow = _pTimer->GetRealTimeTick();
++      if (tmNow - tmLastStats >= 1.0f || tmNow < tmLastStats)
++      {
++        tmLastStats = tmNow;
++        CPrintF("SSTRE viewmodel: fovH %.1f world %.1f k %.3f bound %.3f u %.3f -> %.3f (max dist %.3f m, safe %.3f m, fit %d)\n",
++                fovH, fWorldFOV, k, fBound, u, uEff, fBound * uEff, _srtGlobals.srt_fViewmodelSafeRadius,
++                (int)_srtGlobals.srt_iViewmodelFit);
++      }
++    }
+   }
+   // normal orientation alone also runs the CPU path (identity mapping, no clip)
+   if (RT_Viewmodel.orientNormals)
+@@ -1565,6 +1651,9 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+   // RT: process a model with all its attachmnets
+   RT_RenderModel(entityId, *mo, *rm, false, attchPath, 0, scene);
+ 
++  // viewmodel fit: remember the measured extent of this weapon (used from the next frame)
++  RT_ViewmodelFitUpdate(*mo);
++
+   RT_Viewmodel.active = false;
+ 
+   extern CStaticStackArray<CRenderModel> _armRenderModels;
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index 6a1131162cbb1dd094425a34a277f74b81350444..7d19beeb475e94037ea2436865d2834404e5655f 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -118,6 +118,9 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_bViewmodelProjection;", &_srtGlobals.srt_bViewmodelProjection);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bViewmodelNearClip;", &_srtGlobals.srt_bViewmodelNearClip);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fViewmodelDepthScale;", &_srtGlobals.srt_fViewmodelDepthScale);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iViewmodelFit;", &_srtGlobals.srt_iViewmodelFit);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fViewmodelSafeRadius;", &_srtGlobals.srt_fViewmodelSafeRadius);
++  _pShell->DeclareSymbol("user INDEX srt_bViewmodelStats;", &_srtGlobals.srt_bViewmodelStats);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bWeaponNormalsOriented;", &_srtGlobals.srt_bWeaponNormalsOriented);
+ 
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fSunIntensity;", &_srtGlobals.srt_fSunIntensity);
+@@ -251,6 +254,9 @@ void SSRT::SSRTMain::NormalizeShellVariables()
+   _srtGlobals.srt_bViewmodelProjection = !!_srtGlobals.srt_bViewmodelProjection;
+   _srtGlobals.srt_bViewmodelNearClip = !!_srtGlobals.srt_bViewmodelNearClip;
+   _srtGlobals.srt_fViewmodelDepthScale = Clamp(_srtGlobals.srt_fViewmodelDepthScale, 0.05f, 1.0f);
++  _srtGlobals.srt_iViewmodelFit = Clamp(_srtGlobals.srt_iViewmodelFit, (INDEX)0, (INDEX)1);
++  _srtGlobals.srt_fViewmodelSafeRadius = Clamp(_srtGlobals.srt_fViewmodelSafeRadius, 0.05f, 2.0f);
++  _srtGlobals.srt_bViewmodelStats = !!_srtGlobals.srt_bViewmodelStats;
+   _srtGlobals.srt_bWeaponNormalsOriented = !!_srtGlobals.srt_bWeaponNormalsOriented;
+ 
+   _srtGlobals.srt_fSunIntensity = Max(_srtGlobals.srt_fSunIntensity, 0.0f);
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index bc9372991fc3be91766c72d67d280bb1d5ef0a43..b7fa18618158f088d1781788cbff54d4bf202993 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -58,6 +58,11 @@ struct SSRTGlobals
+   INDEX srt_bViewmodelProjection = 1;
+   INDEX srt_bViewmodelNearClip = 1;
+   FLOAT srt_fViewmodelDepthScale = 1.0f;
++  // SSTRE: viewmodel fit (EXP-026b): keep the whole weapon within srt_fViewmodelSafeRadius
++  // metres of the eye (uniform scale, image unchanged); 0 = off (preview3 behaviour)
++  INDEX srt_iViewmodelFit = 0;
++  FLOAT srt_fViewmodelSafeRadius = 0.35f;
++  INDEX srt_bViewmodelStats = 0;  // print k, bound and scale once per second (not saved)
+   // SSTRE: generated (flat) weapon normals face the side the authored normals face
+   INDEX srt_bWeaponNormalsOriented = 1;
+   INDEX srt_bShowGradients = 0;
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+index 120d03cb4c7c6b23339c0d0e1933df013fba6ebe..b7a9df5acf775b7f4d31e65cbe741eac678886f0 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -31,6 +31,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ #include "SSRTGlobals.h"
+ 
+ #include <vector>
++#include <map>
+ 
+ 
+ 
+@@ -261,6 +262,9 @@ static void RT_PrepareRotation(const CRenderModel &rm, const FLOAT3D &viewerPos,
+ // srt_fViewmodelDepthScale (pulls the weapon towards the camera, image unchanged).
+ // Geometry nearer than the weapon's front clip is clipped away, like in raster.
+ // Normals are kept as for the unmodified weapon, so shading does not change.
++// Viewmodel fit (srt_iViewmodelFit): the uniform scale is lowered so that the whole weapon
++// lies within srt_fViewmodelSafeRadius of the eye, inside the player's collision volume,
++// so it cannot intersect static world geometry at any angle (image unchanged, see EXP-026b).
+ struct RT_ViewmodelState
+ {
+   bool          active;
+@@ -270,9 +274,16 @@ struct RT_ViewmodelState
+   bool          orientNormals;  // flip generated face normals towards the authored normals
+   FLOAT3D       camPos;
+   FLOATmatrix3D camRot;   // columns are camera axes in world space
++  FLOAT         invK;       // 1/k of the projection mapping (1 if the projection is off)
++  FLOAT         measuredR;  // largest eye distance of the uploaded parts at scale 1 (this model)
++  bool          measure;    // the projection mapping is active, so measuredR is valid
+ };
+ static RT_ViewmodelState RT_Viewmodel = {};
+ 
++// largest eye distance at scale 1 seen so far per weapon model (max-hold, so the scale
++// does not pulse with the animation); seeded from the all-frames bounding box
++static std::map<const void *, FLOAT> RT_mapViewmodelBound;
++
+ static std::vector<FLOAT3D>     RT_avViewmodelPos;
+ static std::vector<FLOAT3D>     RT_avViewmodelNor;
+ static std::vector<GFXTexCoord> RT_atexViewmodel;
+@@ -435,6 +446,9 @@ static bool RT_ApplyViewmodelProjection(SSRT::CModelGeometry &g, const GFXNormal
+   for (INDEX i = 0; i < ctOut; i++)
+   {
+     const FLOAT3D &pc = RT_avViewmodelPos[i];
++    // viewmodel fit: eye distance of this vertex at scale 1
++    const FLOAT3D m1(pc(1), pc(2), pc(3) * s.invK);
++    RT_Viewmodel.measuredR = Max(RT_Viewmodel.measuredR, (FLOAT)m1.Length());
+     const FLOAT3D q(pc(1) * s.lateralScale, pc(2) * s.lateralScale, pc(3) * s.depthScale);
+     const FLOAT3D w = RT_MulMV(s.camRot, q);
+     GFXVertex &v = RT_avtxViewmodel[i];
+@@ -1480,6 +1494,45 @@ void RT_AddModelEntity(CEntity *penModel, SSRT::Scene *pScene)
+ }
+ 
+ 
++// SSTRE: viewmodel fit. Returns the eye distance bound of the weapon at scale 1:
++// the max-hold of the measured parts if this model was drawn before, otherwise the
++// all-frames bounding box of the main model (attachments are added once measured).
++// rm holds the model placement relative to the camera at this point.
++static FLOAT RT_ViewmodelFitBound(CModelObject &mo, const CRenderModel &rm, FLOAT invK)
++{
++  const void *key = mo.GetData();
++  auto it = RT_mapViewmodelBound.find(key);
++  if (it != RT_mapViewmodelBound.end())
++  {
++    return it->second;
++  }
++
++  FLOATaabbox3D bb;
++  mo.GetAllFramesBBox(bb);
++  const FLOAT3D vMin = bb.Min(), vMax = bb.Max();
++  FLOAT fBound = 0.0f;
++  for (INDEX c = 0; c < 8; c++)
++  {
++    FLOAT3D p((c & 1) ? vMax(1) : vMin(1), (c & 2) ? vMax(2) : vMin(2), (c & 4) ? vMax(3) : vMin(3));
++    p(1) *= mo.mo_Stretch(1); p(2) *= mo.mo_Stretch(2); p(3) *= mo.mo_Stretch(3);
++    const FLOAT3D pc = RT_MulMV(rm.rm_mObjectRotation, p) + rm.rm_vObjectPosition;
++    const FLOAT3D m1(pc(1), pc(2), pc(3) * invK);
++    fBound = Max(fBound, (FLOAT)m1.Length());
++  }
++  RT_mapViewmodelBound[key] = fBound;
++  return fBound;
++}
++
++static void RT_ViewmodelFitUpdate(CModelObject &mo)
++{
++  if (!RT_Viewmodel.measure || RT_Viewmodel.measuredR <= 0.0f)
++  {
++    return;
++  }
++  FLOAT &fBound = RT_mapViewmodelBound[mo.GetData()];
++  fBound = Max(fBound, RT_Viewmodel.measuredR);
++}
++
+ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId, FLOAT fovH, FLOAT nearClip, SSRT::Scene *scene)
+ {
+   // SSTRE: viewmodel projection, see RT_ApplyViewmodelProjection
+@@ -1487,6 +1540,9 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+   RT_Viewmodel.lateralScale = 1.0f;
+   RT_Viewmodel.depthScale = 1.0f;
+   RT_Viewmodel.nearClip = 0.0f;
++  RT_Viewmodel.invK = 1.0f;
++  RT_Viewmodel.measuredR = 0.0f;
++  RT_Viewmodel.measure = false;
+   RT_Viewmodel.orientNormals = !!_srtGlobals.srt_bWeaponNormalsOriented;
+   RT_Viewmodel.camPos = scene->GetCameraPosition();
+   RT_Viewmodel.camRot = scene->GetCameraRotation();
+@@ -1495,10 +1551,40 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+   {
+     const FLOAT k = tanf(RadAngle(fWorldFOV * 0.5f)) / tanf(RadAngle(fovH * 0.5f));
+     const FLOAT u = Clamp(_srtGlobals.srt_fViewmodelDepthScale, 0.05f, 1.0f);
+-    RT_Viewmodel.lateralScale = u;
+-    RT_Viewmodel.depthScale = u / k;
++    FLOAT uEff = u;
++    FLOAT fBound = 0.0f;
++    if (_srtGlobals.srt_iViewmodelFit > 0 || _srtGlobals.srt_bViewmodelStats)
++    {
++      fBound = RT_ViewmodelFitBound(*mo, *rm, 1.0f / k);
++    }
++    if (_srtGlobals.srt_iViewmodelFit > 0)
++    {
++      // lower the uniform scale until the whole weapon lies within the safe radius
++      const FLOAT fSafe = Clamp(_srtGlobals.srt_fViewmodelSafeRadius, 0.05f, 2.0f);
++      if (fBound * uEff > fSafe)
++      {
++        uEff = Max(fSafe / fBound, 0.05f);
++      }
++    }
++    RT_Viewmodel.invK = 1.0f / k;
++    RT_Viewmodel.measure = true;
++    RT_Viewmodel.lateralScale = uEff;
++    RT_Viewmodel.depthScale = uEff / k;
+     RT_Viewmodel.nearClip = _srtGlobals.srt_bViewmodelNearClip ? Max(nearClip, 0.0f) : 0.0f;
+     RT_Viewmodel.active = true;
++
++    if (_srtGlobals.srt_bViewmodelStats)
++    {
++      static TIME tmLastStats = -1.0f;
++      const TIME tmNow = _pTimer->GetRealTimeTick();
++      if (tmNow - tmLastStats >= 1.0f || tmNow < tmLastStats)
++      {
++        tmLastStats = tmNow;
++        CPrintF("SSTRE viewmodel: fovH %.1f world %.1f k %.3f bound %.3f u %.3f -> %.3f (max dist %.3f m, safe %.3f m, fit %d)\n",
++                fovH, fWorldFOV, k, fBound, u, uEff, fBound * uEff, _srtGlobals.srt_fViewmodelSafeRadius,
++                (int)_srtGlobals.srt_iViewmodelFit);
++      }
++    }
+   }
+   // normal orientation alone also runs the CPU path (identity mapping, no clip)
+   if (RT_Viewmodel.orientNormals)
+@@ -1565,6 +1651,9 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+   // RT: process a model with all its attachmnets
+   RT_RenderModel(entityId, *mo, *rm, false, attchPath, 0, scene);
+ 
++  // viewmodel fit: remember the measured extent of this weapon (used from the next frame)
++  RT_ViewmodelFitUpdate(*mo);
++
+   RT_Viewmodel.active = false;
+ 
+   extern CStaticStackArray<CRenderModel> _armRenderModels;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index 6a1131162cbb1dd094425a34a277f74b81350444..7d19beeb475e94037ea2436865d2834404e5655f 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -118,6 +118,9 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user INDEX srt_bViewmodelProjection;", &_srtGlobals.srt_bViewmodelProjection);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bViewmodelNearClip;", &_srtGlobals.srt_bViewmodelNearClip);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fViewmodelDepthScale;", &_srtGlobals.srt_fViewmodelDepthScale);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iViewmodelFit;", &_srtGlobals.srt_iViewmodelFit);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fViewmodelSafeRadius;", &_srtGlobals.srt_fViewmodelSafeRadius);
++  _pShell->DeclareSymbol("user INDEX srt_bViewmodelStats;", &_srtGlobals.srt_bViewmodelStats);
+   _pShell->DeclareSymbol("persistent user INDEX srt_bWeaponNormalsOriented;", &_srtGlobals.srt_bWeaponNormalsOriented);
+ 
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fSunIntensity;", &_srtGlobals.srt_fSunIntensity);
+@@ -251,6 +254,9 @@ void SSRT::SSRTMain::NormalizeShellVariables()
+   _srtGlobals.srt_bViewmodelProjection = !!_srtGlobals.srt_bViewmodelProjection;
+   _srtGlobals.srt_bViewmodelNearClip = !!_srtGlobals.srt_bViewmodelNearClip;
+   _srtGlobals.srt_fViewmodelDepthScale = Clamp(_srtGlobals.srt_fViewmodelDepthScale, 0.05f, 1.0f);
++  _srtGlobals.srt_iViewmodelFit = Clamp(_srtGlobals.srt_iViewmodelFit, (INDEX)0, (INDEX)1);
++  _srtGlobals.srt_fViewmodelSafeRadius = Clamp(_srtGlobals.srt_fViewmodelSafeRadius, 0.05f, 2.0f);
++  _srtGlobals.srt_bViewmodelStats = !!_srtGlobals.srt_bViewmodelStats;
+   _srtGlobals.srt_bWeaponNormalsOriented = !!_srtGlobals.srt_bWeaponNormalsOriented;
+ 
+   _srtGlobals.srt_fSunIntensity = Max(_srtGlobals.srt_fSunIntensity, 0.0f);
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index bc9372991fc3be91766c72d67d280bb1d5ef0a43..b7fa18618158f088d1781788cbff54d4bf202993 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -58,6 +58,11 @@ struct SSRTGlobals
+   INDEX srt_bViewmodelProjection = 1;
+   INDEX srt_bViewmodelNearClip = 1;
+   FLOAT srt_fViewmodelDepthScale = 1.0f;
++  // SSTRE: viewmodel fit (EXP-026b): keep the whole weapon within srt_fViewmodelSafeRadius
++  // metres of the eye (uniform scale, image unchanged); 0 = off (preview3 behaviour)
++  INDEX srt_iViewmodelFit = 0;
++  FLOAT srt_fViewmodelSafeRadius = 0.35f;
++  INDEX srt_bViewmodelStats = 0;  // print k, bound and scale once per second (not saved)
+   // SSTRE: generated (flat) weapon normals face the side the authored normals face
+   INDEX srt_bWeaponNormalsOriented = 1;
+   INDEX srt_bShowGradients = 0;

@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Mon, 30 Nov 2026 00:37:03 +0100
+Subject: [PATCH] rt(scene): rebuild the RT scene after the world was cleared
+ (savegame load)
+
+Loading a savegame of the level that is currently played keeps the world
+name, so SSRTMain::ProcessWorld reused the scene although StopGame had
+already called CWorld::Clear(). The rasterized translucent brush parts
+(SceneBrushes::entityToRasterizedParts) keep raw CTextureObject pointers
+into the old brush polygons; the first frame after the load called
+GetFrame() on a freed texture object and crashed in
+CAnimObject::FrameInTime (access violation, RT only).
+
+NotifyGameStopped (called right after CWorld::Clear) now marks the scene
+stale, and the next processed world rebuilds it, like a level change.
+This also drops every other per-world cache of the scene (CustomInfo,
+light lists, movable states) instead of reusing it across a reload.
+
+(from m01/load 50e491e1)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp | 12 ++++++++++--
+ SamTFE/Sources/Engine/Raytracing/SSRT.h   |  3 +++
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp | 12 ++++++++++--
+ SamTSE/Sources/Engine/Raytracing/SSRT.h   |  3 +++
+ 4 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index a9c0a583ef0c3c3cbad4d5ce74ddd5076831d24d..e2630b973501b234c031ec0a96cc32e36121d057 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -383,6 +383,7 @@ SSRT::SSRTMain::SSRTMain() :
+   worldRenderInfo{},
+   currentScene(nullptr),
+   wasWorldProcessed(false),
++  isSceneStale(false),
+   currentFirstPersonModelCount(0),
+   isFrameStarted(false),
+   curWindowWidth(0),
+@@ -534,12 +535,16 @@ void SSRT::SSRTMain::ProcessWorld(const CWorldRenderingInfo &info)
+   wasWorldProcessed = true;
+   worldRenderInfo = info;
+ 
+-  // if a new world was requested, recreate the scene
+-  if (currentScene == nullptr || info.pWorld->GetName() != currentScene->GetWorldName())
++  // if a new world was requested, recreate the scene;
++  // also after the world was cleared (savegame load of the same level): the scene keeps
++  // raw pointers into the old world (rasterized translucent parts' CTextureObject,
++  // CustomInfo), which dangle once CWorld::Clear() has freed the brushes
++  if (currentScene == nullptr || isSceneStale || info.pWorld->GetName() != currentScene->GetWorldName())
+   {
+     delete currentScene;
+     currentScene = new Scene(instance, info.pWorld, textureUploader);
+   }
++  isSceneStale = false;
+ 
+   // update models and movable brushes in scene
+   currentScene->Update(worldRenderInfo);
+@@ -870,6 +875,9 @@ void SSRT::SSRTMain::NotifyGameStopped()
+     currentScene->ResetOnGameStop();
+   }
+ 
++  // called right after CWorld::Clear(); rebuild the scene on the next processed world
++  isSceneStale = true;
++
+   wasWorldProcessed = false;
+ }
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.h b/SamTFE/Sources/Engine/Raytracing/SSRT.h
+index 5a2fb5161e0a4df53a1ebbbe3b6a119eb3f37625..016c1d8d20d15187611498308de44a984f148f3e 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.h
+@@ -71,6 +71,9 @@ private:
+ 
+   Scene                 *currentScene;
+   bool                  wasWorldProcessed;
++  // the world was cleared (game stopped / savegame load): the scene must be rebuilt
++  // even if the next world has the same name, its caches point into the old world
++  bool                  isSceneStale;
+ 
+   // each first person model (left, right revolver, other weapons) should have its 
+   // fake entity to attach to, this counter will be used to simulate ID for fake entity
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index a9c0a583ef0c3c3cbad4d5ce74ddd5076831d24d..e2630b973501b234c031ec0a96cc32e36121d057 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -383,6 +383,7 @@ SSRT::SSRTMain::SSRTMain() :
+   worldRenderInfo{},
+   currentScene(nullptr),
+   wasWorldProcessed(false),
++  isSceneStale(false),
+   currentFirstPersonModelCount(0),
+   isFrameStarted(false),
+   curWindowWidth(0),
+@@ -534,12 +535,16 @@ void SSRT::SSRTMain::ProcessWorld(const CWorldRenderingInfo &info)
+   wasWorldProcessed = true;
+   worldRenderInfo = info;
+ 
+-  // if a new world was requested, recreate the scene
+-  if (currentScene == nullptr || info.pWorld->GetName() != currentScene->GetWorldName())
++  // if a new world was requested, recreate the scene;
++  // also after the world was cleared (savegame load of the same level): the scene keeps
++  // raw pointers into the old world (rasterized translucent parts' CTextureObject,
++  // CustomInfo), which dangle once CWorld::Clear() has freed the brushes
++  if (currentScene == nullptr || isSceneStale || info.pWorld->GetName() != currentScene->GetWorldName())
+   {
+     delete currentScene;
+     currentScene = new Scene(instance, info.pWorld, textureUploader);
+   }
++  isSceneStale = false;
+ 
+   // update models and movable brushes in scene
+   currentScene->Update(worldRenderInfo);
+@@ -870,6 +875,9 @@ void SSRT::SSRTMain::NotifyGameStopped()
+     currentScene->ResetOnGameStop();
+   }
+ 
++  // called right after CWorld::Clear(); rebuild the scene on the next processed world
++  isSceneStale = true;
++
+   wasWorldProcessed = false;
+ }
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.h b/SamTSE/Sources/Engine/Raytracing/SSRT.h
+index 5a2fb5161e0a4df53a1ebbbe3b6a119eb3f37625..016c1d8d20d15187611498308de44a984f148f3e 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.h
+@@ -71,6 +71,9 @@ private:
+ 
+   Scene                 *currentScene;
+   bool                  wasWorldProcessed;
++  // the world was cleared (game stopped / savegame load): the scene must be rebuilt
++  // even if the next world has the same name, its caches point into the old world
++  bool                  isSceneStale;
+ 
+   // each first person model (left, right revolver, other weapons) should have its 
+   // fake entity to attach to, this counter will be used to simulate ID for fake entity

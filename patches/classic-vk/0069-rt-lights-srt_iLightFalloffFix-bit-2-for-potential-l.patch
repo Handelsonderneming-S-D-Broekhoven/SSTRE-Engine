@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sun, 29 Nov 2026 01:13:02 +0100
+Subject: [PATCH] rt(lights): srt_iLightFalloffFix bit 2 for potential lights
+ that re-emit a dropped light
+
+Fire-model potential lights take the hot spot and fall-off of the dropped SE1
+light they replace; with bit 2 they keep that range (x srt_fLightFalloffFixMultiplier)
+instead of max(5 m, (hot spot + fall-off) x potential multiplier). Default off.
+
+(from m01/light4 08e0392b)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/RTLights.cpp  | 10 +++++++---
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp      |  2 +-
+ SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h |  3 ++-
+ SamTSE/Sources/Engine/Raytracing/RTLights.cpp  | 10 +++++++---
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp      |  2 +-
+ SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h |  3 ++-
+ 6 files changed, 20 insertions(+), 10 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTLights.cpp b/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
+index e71cf22bd1bc3547380aa2e7bc8bb15e3f932f24..1d27ca0673309ba334cf9485d4920c685cd432df 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
+@@ -339,7 +339,8 @@ static void RT_AddModifiedSphereLightToScene(const CLightSource *plsLight,
+                                              bool isDynamic,
+                                              bool isPotential,
+                                              bool isMuzzleFlash,
+-                                             SSRT::Scene *pScene)
++                                             SSRT::Scene *pScene,
++                                             bool isPotentialFromLight = false)
+ {
+   SSRT::CSphereLight light = {};
+   light.plsLight = plsLight;
+@@ -361,7 +362,10 @@ static void RT_AddModifiedSphereLightToScene(const CLightSource *plsLight,
+   else if (isPotential)
+   {
+     light.radius = Max(_srtGlobals.srt_fPotentialLightSphRadiusMin, hotspotDistance * _srtGlobals.srt_fPotentialLightSphRadiusMultiplier);
+-    light.falloffDistance = Max(_srtGlobals.srt_fPotentialLightSphFalloffMin, f * _srtGlobals.srt_fPotentialLightSphFalloffMultiplier);
++    // SSTRE (LIGHT4): a potential light that re-emits a dropped SE1 light keeps that light's range
++    light.falloffDistance = (isPotentialFromLight && (_srtGlobals.srt_iLightFalloffFix & 4) != 0) ?
++      f * _srtGlobals.srt_fLightFalloffFixMultiplier :
++      Max(_srtGlobals.srt_fPotentialLightSphFalloffMin, f * _srtGlobals.srt_fPotentialLightSphFalloffMultiplier);
+   }
+   else if (isDynamic)
+   {
+@@ -1010,7 +1014,7 @@ static INDEX RT_TryAddPotentialLight(CEntity *pEn, SSRT::Scene *pScene)
+                                        plsLight->ls_rHotSpot,
+                                        plsLight->ls_rFallOff,
+                                        isDynamic, true, false,
+-                                       pScene);
++                                       pScene, true);
+     }
+   }
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index 9b14be995cdb0eb0cad9536de5dc01281bf57714..a9c0a583ef0c3c3cbad4d5ce74ddd5076831d24d 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -297,7 +297,7 @@ void SSRT::SSRTMain::NormalizeShellVariables()
+   _srtGlobals.srt_fLegacyAmbientLightIntensity = Max(_srtGlobals.srt_fLegacyAmbientLightIntensity, 0.0f);
+   _srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier = Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier, 0.0f);
+   _srtGlobals.srt_fLegacyAmbientLightRadiusMax = Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMax, 0.0f);
+-  _srtGlobals.srt_iLightFalloffFix = Clamp(_srtGlobals.srt_iLightFalloffFix, (INDEX)0, (INDEX)3);
++  _srtGlobals.srt_iLightFalloffFix = Clamp(_srtGlobals.srt_iLightFalloffFix, (INDEX)0, (INDEX)7);
+   _srtGlobals.srt_fLightFalloffFixMultiplier = Max(_srtGlobals.srt_fLightFalloffFixMultiplier, 0.0f);
+   _srtGlobals.srt_iLightDebug = Clamp(_srtGlobals.srt_iLightDebug, (INDEX)0, (INDEX)2);
+   _srtGlobals.srt_bWeaponUseOriginalNormals = !!_srtGlobals.srt_bWeaponUseOriginalNormals;
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 77c74a5f60608226802b4c526f533abc8488e2ab..9665334955c7a2f59abebf13a57a3259f670ff10 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -124,7 +124,8 @@ struct SSRTGlobals
+   // gamma-space shadow-map bytes, so its linear-light equivalent is about ramp^2.2; RTGL1's
+   // ((z - d) / (z - r))^2 with z = (hot spot + fall-off) x 1 carries the same energy within ~10 % for
+   // any hot-spot ratio, x 1.5 carries 2-4x more. bit 0: legacy-converted lights, bit 1:
+-  // Serious-Engine-RT's original (model / cutscene_light) static lights. 0 = off (upstream behaviour).
++  // Serious-Engine-RT's original (model / cutscene_light) static lights, bit 2: fire-model "potential"
++  // lights that re-emit a dropped static light (its own range, no 5 m minimum). 0 = off (upstream).
+   INDEX srt_iLightFalloffFix = 0;
+   FLOAT srt_fLightFalloffFixMultiplier = 1.0f;
+   // debug: 0 off, 1 upload only the legacy-converted lights, 2 all lights except them
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTLights.cpp b/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
+index e71cf22bd1bc3547380aa2e7bc8bb15e3f932f24..1d27ca0673309ba334cf9485d4920c685cd432df 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
+@@ -339,7 +339,8 @@ static void RT_AddModifiedSphereLightToScene(const CLightSource *plsLight,
+                                              bool isDynamic,
+                                              bool isPotential,
+                                              bool isMuzzleFlash,
+-                                             SSRT::Scene *pScene)
++                                             SSRT::Scene *pScene,
++                                             bool isPotentialFromLight = false)
+ {
+   SSRT::CSphereLight light = {};
+   light.plsLight = plsLight;
+@@ -361,7 +362,10 @@ static void RT_AddModifiedSphereLightToScene(const CLightSource *plsLight,
+   else if (isPotential)
+   {
+     light.radius = Max(_srtGlobals.srt_fPotentialLightSphRadiusMin, hotspotDistance * _srtGlobals.srt_fPotentialLightSphRadiusMultiplier);
+-    light.falloffDistance = Max(_srtGlobals.srt_fPotentialLightSphFalloffMin, f * _srtGlobals.srt_fPotentialLightSphFalloffMultiplier);
++    // SSTRE (LIGHT4): a potential light that re-emits a dropped SE1 light keeps that light's range
++    light.falloffDistance = (isPotentialFromLight && (_srtGlobals.srt_iLightFalloffFix & 4) != 0) ?
++      f * _srtGlobals.srt_fLightFalloffFixMultiplier :
++      Max(_srtGlobals.srt_fPotentialLightSphFalloffMin, f * _srtGlobals.srt_fPotentialLightSphFalloffMultiplier);
+   }
+   else if (isDynamic)
+   {
+@@ -1010,7 +1014,7 @@ static INDEX RT_TryAddPotentialLight(CEntity *pEn, SSRT::Scene *pScene)
+                                        plsLight->ls_rHotSpot,
+                                        plsLight->ls_rFallOff,
+                                        isDynamic, true, false,
+-                                       pScene);
++                                       pScene, true);
+     }
+   }
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index 9b14be995cdb0eb0cad9536de5dc01281bf57714..a9c0a583ef0c3c3cbad4d5ce74ddd5076831d24d 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -297,7 +297,7 @@ void SSRT::SSRTMain::NormalizeShellVariables()
+   _srtGlobals.srt_fLegacyAmbientLightIntensity = Max(_srtGlobals.srt_fLegacyAmbientLightIntensity, 0.0f);
+   _srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier = Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier, 0.0f);
+   _srtGlobals.srt_fLegacyAmbientLightRadiusMax = Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMax, 0.0f);
+-  _srtGlobals.srt_iLightFalloffFix = Clamp(_srtGlobals.srt_iLightFalloffFix, (INDEX)0, (INDEX)3);
++  _srtGlobals.srt_iLightFalloffFix = Clamp(_srtGlobals.srt_iLightFalloffFix, (INDEX)0, (INDEX)7);
+   _srtGlobals.srt_fLightFalloffFixMultiplier = Max(_srtGlobals.srt_fLightFalloffFixMultiplier, 0.0f);
+   _srtGlobals.srt_iLightDebug = Clamp(_srtGlobals.srt_iLightDebug, (INDEX)0, (INDEX)2);
+   _srtGlobals.srt_bWeaponUseOriginalNormals = !!_srtGlobals.srt_bWeaponUseOriginalNormals;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 77c74a5f60608226802b4c526f533abc8488e2ab..9665334955c7a2f59abebf13a57a3259f670ff10 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -124,7 +124,8 @@ struct SSRTGlobals
+   // gamma-space shadow-map bytes, so its linear-light equivalent is about ramp^2.2; RTGL1's
+   // ((z - d) / (z - r))^2 with z = (hot spot + fall-off) x 1 carries the same energy within ~10 % for
+   // any hot-spot ratio, x 1.5 carries 2-4x more. bit 0: legacy-converted lights, bit 1:
+-  // Serious-Engine-RT's original (model / cutscene_light) static lights. 0 = off (upstream behaviour).
++  // Serious-Engine-RT's original (model / cutscene_light) static lights, bit 2: fire-model "potential"
++  // lights that re-emit a dropped static light (its own range, no 5 m minimum). 0 = off (upstream).
+   INDEX srt_iLightFalloffFix = 0;
+   FLOAT srt_fLightFalloffFixMultiplier = 1.0f;
+   // debug: 0 off, 1 upload only the legacy-converted lights, 2 all lights except them

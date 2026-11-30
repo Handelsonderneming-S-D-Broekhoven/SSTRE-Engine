@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sun, 29 Nov 2026 16:03:40 +0100
+Subject: [PATCH] rt(viewmodel): srt_iViewmodelFit defaults to 1 (tfe,tse)
+
+Separate so it can be dropped: the default is a lead decision after the
+EXP-026b runtime repro (occlusion ratio and FPS A/B). 0 restores preview3.
+
+(from m01/wpn2 db37bbff)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h | 4 ++--
+ SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h | 4 ++--
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index b7fa18618158f088d1781788cbff54d4bf202993..0fedb8ef864d39731f9a13d9e07d3890c3ce32ca 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -59,8 +59,8 @@ struct SSRTGlobals
+   INDEX srt_bViewmodelNearClip = 1;
+   FLOAT srt_fViewmodelDepthScale = 1.0f;
+   // SSTRE: viewmodel fit (EXP-026b): keep the whole weapon within srt_fViewmodelSafeRadius
+-  // metres of the eye (uniform scale, image unchanged); 0 = off (preview3 behaviour)
+-  INDEX srt_iViewmodelFit = 0;
++  // metres of the eye (uniform scale, image unchanged); 0 = off (preview3 behaviour), 1 = default
++  INDEX srt_iViewmodelFit = 1;
+   FLOAT srt_fViewmodelSafeRadius = 0.35f;
+   INDEX srt_bViewmodelStats = 0;  // print k, bound and scale once per second (not saved)
+   // SSTRE: generated (flat) weapon normals face the side the authored normals face
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index b7fa18618158f088d1781788cbff54d4bf202993..0fedb8ef864d39731f9a13d9e07d3890c3ce32ca 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -59,8 +59,8 @@ struct SSRTGlobals
+   INDEX srt_bViewmodelNearClip = 1;
+   FLOAT srt_fViewmodelDepthScale = 1.0f;
+   // SSTRE: viewmodel fit (EXP-026b): keep the whole weapon within srt_fViewmodelSafeRadius
+-  // metres of the eye (uniform scale, image unchanged); 0 = off (preview3 behaviour)
+-  INDEX srt_iViewmodelFit = 0;
++  // metres of the eye (uniform scale, image unchanged); 0 = off (preview3 behaviour), 1 = default
++  INDEX srt_iViewmodelFit = 1;
+   FLOAT srt_fViewmodelSafeRadius = 0.35f;
+   INDEX srt_bViewmodelStats = 0;  // print k, bound and scale once per second (not saved)
+   // SSTRE: generated (flat) weapon normals face the side the authored normals face

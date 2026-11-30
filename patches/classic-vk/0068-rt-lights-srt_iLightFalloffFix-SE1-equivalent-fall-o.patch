@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sun, 29 Nov 2026 00:40:54 +0100
+Subject: [PATCH] rt(lights): srt_iLightFalloffFix, SE1-equivalent fall-off for
+ static point lights (default off)
+
+Static SE1 point lights reach RTGL1 with fall-off (hot spot + fall-off) x
+srt_fOriginalLightSphFalloffMultiplier, which is 1.5 for every world without
+a tuned value. SE1's linear ramp acts on gamma-space shadow-map bytes, so its
+linear-light equivalent is about ramp^2.2; RTGL1's ((z - d) / (z - r))^2 with
+z = (hot spot + fall-off) x 1 carries the same energy within about 10 % for
+any hot-spot ratio, while x 1.5 carries 2-4x more (EXP-020d).
+
+srt_iLightFalloffFix: bit 0 legacy-converted lights, bit 1 Serious-Engine-RT
+original static lights; srt_fLightFalloffFixMultiplier (1). Default 0 keeps
+upstream behaviour. The light inventory also prints the mean hot-spot ratio.
+TFE and TSE identical.
+
+(from m01/light4 97949bb7)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/RTLights.cpp | 21 ++++++++++++++++---
+ SamTFE/Sources/Engine/Raytracing/SSRT.cpp     |  4 ++++
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  8 +++++++
+ SamTSE/Sources/Engine/Raytracing/RTLights.cpp | 21 ++++++++++++++++---
+ SamTSE/Sources/Engine/Raytracing/SSRT.cpp     |  4 ++++
+ .../Sources/Engine/Raytracing/SSRTGlobals.h   |  8 +++++++
+ 6 files changed, 60 insertions(+), 6 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTLights.cpp b/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
+index 56925985819a9930d80a0702e48bb567661ace81..e71cf22bd1bc3547380aa2e7bc8bb15e3f932f24 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTLights.cpp
+@@ -320,6 +320,16 @@ static FLOAT3D RT_FindMuzzleFlashPositionForPlayerAABB(CEntity *pEn, SSRT::Scene
+ }
+ 
+ 
++// SSTRE (M0.1 LIGHT4, EXP-020d): fall-off multiplier of a static (non-dynamic, non-potential) point
++// light; bLegacy = converted by srt_iLegacyLights. See srt_iLightFalloffFix.
++static float RT_StaticLightFalloffMultiplier(bool bLegacy)
++{
++  const INDEX iBit = bLegacy ? 1 : 2;
++  return (_srtGlobals.srt_iLightFalloffFix & iBit) != 0 ?
++    _srtGlobals.srt_fLightFalloffFixMultiplier : _srtGlobals.srt_fOriginalLightSphFalloffMultiplier;
++}
++
++
+ static void RT_AddModifiedSphereLightToScene(const CLightSource *plsLight,
+                                              ULONG entityID,
+                                              const FLOAT3D &position,
+@@ -362,7 +372,7 @@ static void RT_AddModifiedSphereLightToScene(const CLightSource *plsLight,
+   else
+   {
+     light.radius = Max(_srtGlobals.srt_fOriginalLightSphRadiusMin, hotspotDistance * _srtGlobals.srt_fOriginalLightSphRadiusMultiplier);
+-    light.falloffDistance = f * _srtGlobals.srt_fOriginalLightSphFalloffMultiplier;
++    light.falloffDistance = f * RT_StaticLightFalloffMultiplier(false);
+   }
+ 
+   pScene->AddLight(light);
+@@ -1029,7 +1039,7 @@ static bool RT_BuildLegacyLight(const CLightSource *plsLight, SSRT::CSphereLight
+   light.absPosition = pEn->GetLerpedPlacement().pl_PositionVector;
+ 
+   const float h = plsLight->ls_rHotSpot;
+-  const float f = (h + plsLight->ls_rFallOff) * _srtGlobals.srt_fOriginalLightSphFalloffMultiplier;
++  const float f = (h + plsLight->ls_rFallOff) * RT_StaticLightFalloffMultiplier(true);
+ 
+   if (bAmbient)
+   {
+@@ -1229,7 +1239,7 @@ void RT_PrintLightInventory(SSRT::Scene *pScene)
+   INDEX ctDir = 0, ctDirAmbient = 0, ctDynamic = 0, ctDark = 0, ctFlareOnly = 0;
+   INDEX ctStaticModel = 0, ctStaticWhitelisted = 0, ctStaticPoint = 0, ctStaticFill = 0;
+   INDEX ctNoDiffusion = 0, ctMasked = 0, ctAnimated = 0, ctSubAmbient = 0;
+-  double fSumFallOffPoint = 0, fSumFallOffFill = 0;
++  double fSumFallOffPoint = 0, fSumFallOffFill = 0, fSumHotRatioPoint = 0, fSumHotRatioFill = 0;
+ 
+   FOREACHINDYNAMICCONTAINER(pWorld->wo_cenEntities, CEntity, iten)
+   {
+@@ -1265,11 +1275,13 @@ void RT_PrintLightInventory(SSRT::Scene *pScene)
+     {
+       ctStaticFill++;
+       fSumFallOffFill += pls->ls_rFallOff;
++      fSumHotRatioFill += pls->ls_rHotSpot / Max(pls->ls_rFallOff, 0.001f);
+     }
+     else
+     {
+       ctStaticPoint++;
+       fSumFallOffPoint += pls->ls_rFallOff;
++      fSumHotRatioPoint += pls->ls_rHotSpot / Max(pls->ls_rFallOff, 0.001f);
+     }
+   }
+ 
+@@ -1321,6 +1333,9 @@ void RT_PrintLightInventory(SSRT::Scene *pScene)
+           ctStaticModel + ctStaticWhitelisted, ctStaticModel, ctStaticWhitelisted,
+           ctStaticPoint, ctStaticPoint ? fSumFallOffPoint / ctStaticPoint : 0.0,
+           ctStaticFill, ctStaticFill ? fSumFallOffFill / ctStaticFill : 0.0);
++  CPrintF("  mean hot spot / fall-off: dropped point %.2f, dropped fill %.2f; falloff multiplier original %.2f, legacy %.2f\n",
++          ctStaticPoint ? fSumHotRatioPoint / ctStaticPoint : 0.0, ctStaticFill ? fSumHotRatioFill / ctStaticFill : 0.0,
++          RT_StaticLightFalloffMultiplier(false), RT_StaticLightFalloffMultiplier(true));
+   CPrintF("  static flags: no diffusion %d, polygonal mask %d, animated %d, subtract sector ambient %d\n",
+           ctNoDiffusion, ctMasked, ctAnimated, ctSubAmbient);
+   CPrintF("  sectors %d, with ambient colour %d (mean %.1f/255, max %d/255); polygons %d, with directional ambient %d\n",
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+index 7d19beeb475e94037ea2436865d2834404e5655f..9b14be995cdb0eb0cad9536de5dc01281bf57714 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -148,6 +148,8 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightIntensity;", &_srtGlobals.srt_fLegacyAmbientLightIntensity);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightRadiusMultiplier;", &_srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightRadiusMax;", &_srtGlobals.srt_fLegacyAmbientLightRadiusMax);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iLightFalloffFix;", &_srtGlobals.srt_iLightFalloffFix);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fLightFalloffFixMultiplier;", &_srtGlobals.srt_fLightFalloffFixMultiplier);
+   _pShell->DeclareSymbol("user INDEX srt_iLightDebug;", &_srtGlobals.srt_iLightDebug);
+   _pShell->DeclareSymbol("user INDEX srt_bLightInventory;", &_srtGlobals.srt_bLightInventory);
+ 
+@@ -295,6 +297,8 @@ void SSRT::SSRTMain::NormalizeShellVariables()
+   _srtGlobals.srt_fLegacyAmbientLightIntensity = Max(_srtGlobals.srt_fLegacyAmbientLightIntensity, 0.0f);
+   _srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier = Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier, 0.0f);
+   _srtGlobals.srt_fLegacyAmbientLightRadiusMax = Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMax, 0.0f);
++  _srtGlobals.srt_iLightFalloffFix = Clamp(_srtGlobals.srt_iLightFalloffFix, (INDEX)0, (INDEX)3);
++  _srtGlobals.srt_fLightFalloffFixMultiplier = Max(_srtGlobals.srt_fLightFalloffFixMultiplier, 0.0f);
+   _srtGlobals.srt_iLightDebug = Clamp(_srtGlobals.srt_iLightDebug, (INDEX)0, (INDEX)2);
+   _srtGlobals.srt_bWeaponUseOriginalNormals = !!_srtGlobals.srt_bWeaponUseOriginalNormals;
+ 
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 0fedb8ef864d39731f9a13d9e07d3890c3ce32ca..77c74a5f60608226802b4c526f533abc8488e2ab 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -119,6 +119,14 @@ struct SSRTGlobals
+   FLOAT srt_fLegacyAmbientLightIntensity = 1.0f;
+   FLOAT srt_fLegacyAmbientLightRadiusMultiplier = 0.25f;
+   FLOAT srt_fLegacyAmbientLightRadiusMax = 1.0f;
++  // SSTRE (M0.1 LIGHT4, EXP-020d): fall-off of static SE1 point lights independent of the per-world
++  // original_light_sph_falloff_multiplier (1.5 for every untuned world). SE1's linear ramp acts on
++  // gamma-space shadow-map bytes, so its linear-light equivalent is about ramp^2.2; RTGL1's
++  // ((z - d) / (z - r))^2 with z = (hot spot + fall-off) x 1 carries the same energy within ~10 % for
++  // any hot-spot ratio, x 1.5 carries 2-4x more. bit 0: legacy-converted lights, bit 1:
++  // Serious-Engine-RT's original (model / cutscene_light) static lights. 0 = off (upstream behaviour).
++  INDEX srt_iLightFalloffFix = 0;
++  FLOAT srt_fLightFalloffFixMultiplier = 1.0f;
+   // debug: 0 off, 1 upload only the legacy-converted lights, 2 all lights except them
+   INDEX srt_iLightDebug = 0;
+   // debug: print a light/ambient inventory of the world on load and per-frame light counts
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTLights.cpp b/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
+index 56925985819a9930d80a0702e48bb567661ace81..e71cf22bd1bc3547380aa2e7bc8bb15e3f932f24 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTLights.cpp
+@@ -320,6 +320,16 @@ static FLOAT3D RT_FindMuzzleFlashPositionForPlayerAABB(CEntity *pEn, SSRT::Scene
+ }
+ 
+ 
++// SSTRE (M0.1 LIGHT4, EXP-020d): fall-off multiplier of a static (non-dynamic, non-potential) point
++// light; bLegacy = converted by srt_iLegacyLights. See srt_iLightFalloffFix.
++static float RT_StaticLightFalloffMultiplier(bool bLegacy)
++{
++  const INDEX iBit = bLegacy ? 1 : 2;
++  return (_srtGlobals.srt_iLightFalloffFix & iBit) != 0 ?
++    _srtGlobals.srt_fLightFalloffFixMultiplier : _srtGlobals.srt_fOriginalLightSphFalloffMultiplier;
++}
++
++
+ static void RT_AddModifiedSphereLightToScene(const CLightSource *plsLight,
+                                              ULONG entityID,
+                                              const FLOAT3D &position,
+@@ -362,7 +372,7 @@ static void RT_AddModifiedSphereLightToScene(const CLightSource *plsLight,
+   else
+   {
+     light.radius = Max(_srtGlobals.srt_fOriginalLightSphRadiusMin, hotspotDistance * _srtGlobals.srt_fOriginalLightSphRadiusMultiplier);
+-    light.falloffDistance = f * _srtGlobals.srt_fOriginalLightSphFalloffMultiplier;
++    light.falloffDistance = f * RT_StaticLightFalloffMultiplier(false);
+   }
+ 
+   pScene->AddLight(light);
+@@ -1029,7 +1039,7 @@ static bool RT_BuildLegacyLight(const CLightSource *plsLight, SSRT::CSphereLight
+   light.absPosition = pEn->GetLerpedPlacement().pl_PositionVector;
+ 
+   const float h = plsLight->ls_rHotSpot;
+-  const float f = (h + plsLight->ls_rFallOff) * _srtGlobals.srt_fOriginalLightSphFalloffMultiplier;
++  const float f = (h + plsLight->ls_rFallOff) * RT_StaticLightFalloffMultiplier(true);
+ 
+   if (bAmbient)
+   {
+@@ -1229,7 +1239,7 @@ void RT_PrintLightInventory(SSRT::Scene *pScene)
+   INDEX ctDir = 0, ctDirAmbient = 0, ctDynamic = 0, ctDark = 0, ctFlareOnly = 0;
+   INDEX ctStaticModel = 0, ctStaticWhitelisted = 0, ctStaticPoint = 0, ctStaticFill = 0;
+   INDEX ctNoDiffusion = 0, ctMasked = 0, ctAnimated = 0, ctSubAmbient = 0;
+-  double fSumFallOffPoint = 0, fSumFallOffFill = 0;
++  double fSumFallOffPoint = 0, fSumFallOffFill = 0, fSumHotRatioPoint = 0, fSumHotRatioFill = 0;
+ 
+   FOREACHINDYNAMICCONTAINER(pWorld->wo_cenEntities, CEntity, iten)
+   {
+@@ -1265,11 +1275,13 @@ void RT_PrintLightInventory(SSRT::Scene *pScene)
+     {
+       ctStaticFill++;
+       fSumFallOffFill += pls->ls_rFallOff;
++      fSumHotRatioFill += pls->ls_rHotSpot / Max(pls->ls_rFallOff, 0.001f);
+     }
+     else
+     {
+       ctStaticPoint++;
+       fSumFallOffPoint += pls->ls_rFallOff;
++      fSumHotRatioPoint += pls->ls_rHotSpot / Max(pls->ls_rFallOff, 0.001f);
+     }
+   }
+ 
+@@ -1321,6 +1333,9 @@ void RT_PrintLightInventory(SSRT::Scene *pScene)
+           ctStaticModel + ctStaticWhitelisted, ctStaticModel, ctStaticWhitelisted,
+           ctStaticPoint, ctStaticPoint ? fSumFallOffPoint / ctStaticPoint : 0.0,
+           ctStaticFill, ctStaticFill ? fSumFallOffFill / ctStaticFill : 0.0);
++  CPrintF("  mean hot spot / fall-off: dropped point %.2f, dropped fill %.2f; falloff multiplier original %.2f, legacy %.2f\n",
++          ctStaticPoint ? fSumHotRatioPoint / ctStaticPoint : 0.0, ctStaticFill ? fSumHotRatioFill / ctStaticFill : 0.0,
++          RT_StaticLightFalloffMultiplier(false), RT_StaticLightFalloffMultiplier(true));
+   CPrintF("  static flags: no diffusion %d, polygonal mask %d, animated %d, subtract sector ambient %d\n",
+           ctNoDiffusion, ctMasked, ctAnimated, ctSubAmbient);
+   CPrintF("  sectors %d, with ambient colour %d (mean %.1f/255, max %d/255); polygons %d, with directional ambient %d\n",
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+index 7d19beeb475e94037ea2436865d2834404e5655f..9b14be995cdb0eb0cad9536de5dc01281bf57714 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/SSRT.cpp
+@@ -148,6 +148,8 @@ void SSRT::SSRTMain::InitShellVariables()
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightIntensity;", &_srtGlobals.srt_fLegacyAmbientLightIntensity);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightRadiusMultiplier;", &_srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier);
+   _pShell->DeclareSymbol("persistent user FLOAT srt_fLegacyAmbientLightRadiusMax;", &_srtGlobals.srt_fLegacyAmbientLightRadiusMax);
++  _pShell->DeclareSymbol("persistent user INDEX srt_iLightFalloffFix;", &_srtGlobals.srt_iLightFalloffFix);
++  _pShell->DeclareSymbol("persistent user FLOAT srt_fLightFalloffFixMultiplier;", &_srtGlobals.srt_fLightFalloffFixMultiplier);
+   _pShell->DeclareSymbol("user INDEX srt_iLightDebug;", &_srtGlobals.srt_iLightDebug);
+   _pShell->DeclareSymbol("user INDEX srt_bLightInventory;", &_srtGlobals.srt_bLightInventory);
+ 
+@@ -295,6 +297,8 @@ void SSRT::SSRTMain::NormalizeShellVariables()
+   _srtGlobals.srt_fLegacyAmbientLightIntensity = Max(_srtGlobals.srt_fLegacyAmbientLightIntensity, 0.0f);
+   _srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier = Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMultiplier, 0.0f);
+   _srtGlobals.srt_fLegacyAmbientLightRadiusMax = Max(_srtGlobals.srt_fLegacyAmbientLightRadiusMax, 0.0f);
++  _srtGlobals.srt_iLightFalloffFix = Clamp(_srtGlobals.srt_iLightFalloffFix, (INDEX)0, (INDEX)3);
++  _srtGlobals.srt_fLightFalloffFixMultiplier = Max(_srtGlobals.srt_fLightFalloffFixMultiplier, 0.0f);
+   _srtGlobals.srt_iLightDebug = Clamp(_srtGlobals.srt_iLightDebug, (INDEX)0, (INDEX)2);
+   _srtGlobals.srt_bWeaponUseOriginalNormals = !!_srtGlobals.srt_bWeaponUseOriginalNormals;
+ 
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 0fedb8ef864d39731f9a13d9e07d3890c3ce32ca..77c74a5f60608226802b4c526f533abc8488e2ab 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -119,6 +119,14 @@ struct SSRTGlobals
+   FLOAT srt_fLegacyAmbientLightIntensity = 1.0f;
+   FLOAT srt_fLegacyAmbientLightRadiusMultiplier = 0.25f;
+   FLOAT srt_fLegacyAmbientLightRadiusMax = 1.0f;
++  // SSTRE (M0.1 LIGHT4, EXP-020d): fall-off of static SE1 point lights independent of the per-world
++  // original_light_sph_falloff_multiplier (1.5 for every untuned world). SE1's linear ramp acts on
++  // gamma-space shadow-map bytes, so its linear-light equivalent is about ramp^2.2; RTGL1's
++  // ((z - d) / (z - r))^2 with z = (hot spot + fall-off) x 1 carries the same energy within ~10 % for
++  // any hot-spot ratio, x 1.5 carries 2-4x more. bit 0: legacy-converted lights, bit 1:
++  // Serious-Engine-RT's original (model / cutscene_light) static lights. 0 = off (upstream behaviour).
++  INDEX srt_iLightFalloffFix = 0;
++  FLOAT srt_fLightFalloffFixMultiplier = 1.0f;
+   // debug: 0 off, 1 upload only the legacy-converted lights, 2 all lights except them
+   INDEX srt_iLightDebug = 0;
+   // debug: print a light/ambient inventory of the world on load and per-frame light counts

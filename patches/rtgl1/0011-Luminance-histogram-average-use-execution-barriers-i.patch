@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Mon, 30 Nov 2026 00:49:46 +0100
+Subject: [PATCH] Luminance histogram/average: use execution barriers in the
+ reductions
+
+CmLuminanceHistogram and CmLuminanceAvg synchronized their shared-memory
+bins only with groupMemoryBarrier(), which orders memory accesses but does
+not make the invocations of a work group wait for each other. Bins could be
+added to before they were zeroed, flushed before all invocations had added
+their pixel, and the parallel reduction could read partial sums that were
+not written yet. The per-frame metering target of the auto exposure was
+therefore nondeterministic, which shows up as brightness pumping.
+
+Use memoryBarrierShared() + barrier() at the four synchronization points.
+No change of the metering algorithm or of the adaptation speed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Source/Shaders/CmLuminanceAvg.comp       | 8 ++++++--
+ Source/Shaders/CmLuminanceHistogram.comp | 9 +++++++--
+ 2 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/Source/Shaders/CmLuminanceAvg.comp b/Source/Shaders/CmLuminanceAvg.comp
+index fa7d4bdb4a7edb8dd86c450e8b68d8af2ef156e5..20e5ca034b69e35ebc924820471167e3dbd66a22 100644
+--- a/Source/Shaders/CmLuminanceAvg.comp
++++ b/Source/Shaders/CmLuminanceAvg.comp
+@@ -43,7 +43,10 @@ void main()
+     uint countInLocalBin = tonemapping.histogram[localBinIndex];
+     histogramWorkGroup[localBinIndex] = countInLocalBin * localBinIndex;
+ 
+-    groupMemoryBarrier();
++    // execution + shared-memory barriers in the reduction: groupMemoryBarrier() alone does not
++    // synchronize invocations, so partial sums could be read before they were written
++    memoryBarrierShared();
++    barrier();
+ 
+     // for the next frame
+     tonemapping.histogram[localBinIndex] = 0;
+@@ -56,7 +59,8 @@ void main()
+             histogramWorkGroup[localBinIndex] += histogramWorkGroup[localBinIndex + cutoff];
+         }
+ 
+-        groupMemoryBarrier();
++        memoryBarrierShared();
++        barrier();
+     }
+ 
+     // only one invocation should write the result
+diff --git a/Source/Shaders/CmLuminanceHistogram.comp b/Source/Shaders/CmLuminanceHistogram.comp
+index 460100ed45fa89d7e464438af1ebd32483c4c5de..46b8618aba2d354a61d9ce20eb7a6b552a4ecc2e 100644
+--- a/Source/Shaders/CmLuminanceHistogram.comp
++++ b/Source/Shaders/CmLuminanceHistogram.comp
+@@ -64,7 +64,10 @@ void main()
+     const uint wgBinIndex = gl_LocalInvocationIndex;
+     histogramWorkGroup[wgBinIndex] = 0;
+ 
+-    groupMemoryBarrier();
++    // execution + shared-memory barrier: every bin must be zeroed before any invocation adds to it
++    // (groupMemoryBarrier() alone orders memory but does not synchronize the invocations)
++    memoryBarrierShared();
++    barrier();
+ 
+ 
+     const ivec2 pix = ivec2(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y);
+@@ -77,7 +80,9 @@ void main()
+         atomicAdd(histogramWorkGroup[colorBin], 1);
+     }
+ 
+-    groupMemoryBarrier();
++    // all invocations must have added their pixel before the work group's bins are flushed
++    memoryBarrierShared();
++    barrier();
+ 
+ 
+     // add the results of each bin in the current work group to global histogram;
