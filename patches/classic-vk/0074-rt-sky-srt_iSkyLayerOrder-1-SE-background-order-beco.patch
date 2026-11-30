@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Mon, 30 Nov 2026 14:14:52 +0100
+Subject: [PATCH] rt(sky): srt_iSkyLayerOrder 1 (SE background order) becomes
+ the default (tfe,tse)
+
+With the Serious-Engine-RT order (0) a translucent sky layer that sorts before
+the opaque sky writes depth and hides it; the layer then blends over albedo
+left from earlier frames (the RT sky pass does not clear colour), so the sky
+trails and ghosts while the camera turns (RDF-024, TFE 01 storm dome). The SE
+order draws opaque background polygons first and translucent ones after them
+without depth write. A/B at 180 deg/s in TFE 01: order 0 and preview4 show
+ghost copies of the background in the sky band, order 1 none. 0 stays
+available for comparison.
+
+(from m01/sky 757f9940)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h | 3 ++-
+ SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h | 3 ++-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 04f5fa35f0e9ed132858a2288916d9eb611e2109..7d94ecf849d446e1b22ca0a77de03688916439ca 100644
+--- a/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTFE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -55,7 +55,8 @@ struct SSRTGlobals
+   INDEX srt_iAnimatedBlendMode = 1;
+   // SKY: 0 = Serious-Engine-RT order (sky layers in batch order, all with depth write); 1 = SE order:
+   // opaque background polygons first, translucent ones after them, far to near, blended layers without depth write
+-  INDEX srt_iSkyLayerOrder = 0;
++  // (default since EXP-031: order 0 lets a translucent sky layer hide the opaque sky and blend over stale albedo)
++  INDEX srt_iSkyLayerOrder = 1;
+   // SKY: diagnostics, 1 = one SSTRE_SKY line per second (storm blendings, sky draws, exposure state)
+   INDEX srt_iSkyDebug = 0;
+   INDEX srt_iTranslucentModelMode = 1;
+diff --git a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+index 04f5fa35f0e9ed132858a2288916d9eb611e2109..7d94ecf849d446e1b22ca0a77de03688916439ca 100644
+--- a/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
++++ b/SamTSE/Sources/Engine/Raytracing/SSRTGlobals.h
+@@ -55,7 +55,8 @@ struct SSRTGlobals
+   INDEX srt_iAnimatedBlendMode = 1;
+   // SKY: 0 = Serious-Engine-RT order (sky layers in batch order, all with depth write); 1 = SE order:
+   // opaque background polygons first, translucent ones after them, far to near, blended layers without depth write
+-  INDEX srt_iSkyLayerOrder = 0;
++  // (default since EXP-031: order 0 lets a translucent sky layer hide the opaque sky and blend over stale albedo)
++  INDEX srt_iSkyLayerOrder = 1;
+   // SKY: diagnostics, 1 = one SSTRE_SKY line per second (storm blendings, sky draws, exposure state)
+   INDEX srt_iSkyDebug = 0;
+   INDEX srt_iTranslucentModelMode = 1;

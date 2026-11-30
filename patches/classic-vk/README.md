@@ -31,6 +31,11 @@ Applies to tx00100xt/SeriousSamClassic-VK at the commit pinned in [`upstream.loc
 | 0059–0060 | RT water medium from the camera sector content type (`srt_iUnderwaterMediumMode`, default 0) | SSTRE (FOG, EXP-027) |
 | 0061–0062 | SE1 fog and haze of the camera sector as RTGL1 distance fog (`srt_iLegacyFogMode`, default 0 = off) and its diagnostics; needs the SSTRE RTGL1 fork (`RgDrawFrameFogParams`, `patches/rtgl1` 0010) (TFE, TSE) | SSTRE (FOGA) |
 | 0063–0064 | RT exposure modes (`srt_iExposureMode`: auto, fixed, clamped auto around `srt_fExposureFixed`); Preview3 default 2 (clamped), fixed -1, clamp 1 (TFE, TSE) | SSTRE (LIGHT3, EXP-020c; default: lead decision) |
+| 0065–0067 | RT first-person viewmodel fit: the traced weapon is kept inside `srt_fViewmodelSafeRadius` of the eye (`srt_iViewmodelFit`, default 1), bound from the in-view vertices (TFE, TSE) | SSTRE (WPN2, EXP-026b) |
+| 0068–0070 | Opt-in SE1-equivalent fall-off for static RT lights (`srt_iLightFalloffFix`, default 0); raster ambient diagnostic `shd_iDebugAmbient` (TFE, TSE) | SSTRE (LIGHT4, EXP-020d) |
+| 0071 | Rebuild the RT scene after the world was cleared (savegame load of the current level; use-after-free fix) (TFE, TSE) | SSTRE (LOAD, RDF-026) |
+| 0072–0074 | RT sky: SE background draw order (`srt_iSkyLayerOrder`, default 1) and `srt_iSkyDebug`; the storm shade scale replaces the Serious-Engine-RT cloud model (`srt_iAnimatedBlendMode` 1) (TFE, TSE) | SSTRE (SKY, EXP-031, RDF-023/024); changes files ported from Serious-Engine-RT |
+| 0075–0076 | Raster alpha-test rule for ray-traced cut-outs (`srt_iAlphaTestMode`, default 1); needs the SSTRE RTGL1 fork (`RG_GEOMETRY_UPLOAD_ALPHA_TEST_ALPHA_ONLY_BIT`, `patches/rtgl1` 0012) (TFE, TSE) | SSTRE (FOL2, EXP-032b, RDF-028) |
 
 ## Code from the secondary upstream (ADR-0008 amendment A1)
 

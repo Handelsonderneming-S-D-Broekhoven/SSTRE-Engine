@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sun, 29 Nov 2026 01:50:55 +0100
+Subject: [PATCH] light(debug): shd_iDebugAmbient raster diagnostic (drop
+ sector / directional ambient)
+
+Debug-only, non-persistent, default 0: bit 0 drops the sector ambient and bit 1
+the directional-light ambient when shadow maps are mixed. Used by EXP-020d to
+measure the share of SE1 raster light that RT has no counterpart for.
+
+(from m01/light4 fd50ebd2)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Graphics/GfxLibrary.cpp | 2 ++
+ SamTFE/Sources/Engine/Light/LayerMixer.cpp    | 6 +++++-
+ SamTSE/Sources/Engine/Graphics/GfxLibrary.cpp | 2 ++
+ SamTSE/Sources/Engine/Light/LayerMixer.cpp    | 6 +++++-
+ 4 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Graphics/GfxLibrary.cpp b/SamTFE/Sources/Engine/Graphics/GfxLibrary.cpp
+index a1caca9e53c3fb2015c8f0bdad27be595c135f68..ea2d74e3a647529abc403ffc567c4d6d56d7b78a 100644
+--- a/SamTFE/Sources/Engine/Graphics/GfxLibrary.cpp
++++ b/SamTFE/Sources/Engine/Graphics/GfxLibrary.cpp
+@@ -1340,6 +1340,8 @@ void CGfxLibrary::Init(void)
+   _pShell->DeclareSymbol("persistent user INDEX shd_bDynamicMipmaps;", (void *) &shd_bDynamicMipmaps);
+   _pShell->DeclareSymbol("persistent user INDEX shd_iFiltering;", (void *) &shd_iFiltering);
+   _pShell->DeclareSymbol("persistent user INDEX shd_iDithering;", (void *) &shd_iDithering);
++  extern INDEX shd_iDebugAmbient;
++  _pShell->DeclareSymbol("user INDEX shd_iDebugAmbient;", (void *) &shd_iDebugAmbient);
+   _pShell->DeclareSymbol("persistent user FLOAT shd_tmFlushDelay;", (void *) &shd_tmFlushDelay);
+   _pShell->DeclareSymbol("persistent user FLOAT shd_fCacheSize;",   (void *) &shd_fCacheSize);
+   _pShell->DeclareSymbol("persistent user INDEX shd_bCacheAll;",    (void *) &shd_bCacheAll);
+diff --git a/SamTFE/Sources/Engine/Light/LayerMixer.cpp b/SamTFE/Sources/Engine/Light/LayerMixer.cpp
+index a4c0b858dcb2743c25134280e612ef1ac1e83035..93e6cc32a9e01991a810b73ff1f0f4dc57778963 100644
+--- a/SamTFE/Sources/Engine/Light/LayerMixer.cpp
++++ b/SamTFE/Sources/Engine/Light/LayerMixer.cpp
+@@ -54,6 +54,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ extern INDEX shd_bFineQuality;
+ extern INDEX shd_iFiltering;
+ extern INDEX shd_iDithering;
++// SSTRE (M0.1 LIGHT4, EXP-020d): raster diagnostic only; bit 0 drops the sector ambient,
++// bit 1 the directional-light ambient from newly mixed shadow maps (set before the level loads)
++INDEX shd_iDebugAmbient = 0;
+ 
+ extern const UBYTE *pubClipByte;
+ extern UBYTE aubSqrt[  SQRTTABLESIZE];
+@@ -2430,7 +2433,8 @@ void CLayerMixer::MixOneMipmap(CBrushShadowMap *pbsm, INDEX iMipmap)
+   COLOR colAmbient = 0x80808000UL; // overide ambient light color for dynamic lights only
+   if( !bDynamicOnly) {
+     colAmbient = AdjustColor( lm_pbpoPolygon->bpo_pbscSector->bsc_colAmbient, _slShdHueShift, _slShdSaturation);
+-    if( lm_pbpoPolygon->bpo_ulFlags&BPOF_HASDIRECTIONALAMBIENT) {
++    if( shd_iDebugAmbient&1) colAmbient = 0;
++    if( (lm_pbpoPolygon->bpo_ulFlags&BPOF_HASDIRECTIONALAMBIENT) && !(shd_iDebugAmbient&2)) {
+       {FOREACHINLIST( CBrushShadowLayer, bsl_lnInShadowMap, lm_pbsmShadowMap->bsm_lhLayers, itbsl) {
+         CBrushShadowLayer &bsl = *itbsl;
+         ASSERT( bsl.bsl_plsLightSource!=NULL);
+diff --git a/SamTSE/Sources/Engine/Graphics/GfxLibrary.cpp b/SamTSE/Sources/Engine/Graphics/GfxLibrary.cpp
+index a1caca9e53c3fb2015c8f0bdad27be595c135f68..ea2d74e3a647529abc403ffc567c4d6d56d7b78a 100644
+--- a/SamTSE/Sources/Engine/Graphics/GfxLibrary.cpp
++++ b/SamTSE/Sources/Engine/Graphics/GfxLibrary.cpp
+@@ -1340,6 +1340,8 @@ void CGfxLibrary::Init(void)
+   _pShell->DeclareSymbol("persistent user INDEX shd_bDynamicMipmaps;", (void *) &shd_bDynamicMipmaps);
+   _pShell->DeclareSymbol("persistent user INDEX shd_iFiltering;", (void *) &shd_iFiltering);
+   _pShell->DeclareSymbol("persistent user INDEX shd_iDithering;", (void *) &shd_iDithering);
++  extern INDEX shd_iDebugAmbient;
++  _pShell->DeclareSymbol("user INDEX shd_iDebugAmbient;", (void *) &shd_iDebugAmbient);
+   _pShell->DeclareSymbol("persistent user FLOAT shd_tmFlushDelay;", (void *) &shd_tmFlushDelay);
+   _pShell->DeclareSymbol("persistent user FLOAT shd_fCacheSize;",   (void *) &shd_fCacheSize);
+   _pShell->DeclareSymbol("persistent user INDEX shd_bCacheAll;",    (void *) &shd_bCacheAll);
+diff --git a/SamTSE/Sources/Engine/Light/LayerMixer.cpp b/SamTSE/Sources/Engine/Light/LayerMixer.cpp
+index a4c0b858dcb2743c25134280e612ef1ac1e83035..93e6cc32a9e01991a810b73ff1f0f4dc57778963 100644
+--- a/SamTSE/Sources/Engine/Light/LayerMixer.cpp
++++ b/SamTSE/Sources/Engine/Light/LayerMixer.cpp
+@@ -54,6 +54,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ extern INDEX shd_bFineQuality;
+ extern INDEX shd_iFiltering;
+ extern INDEX shd_iDithering;
++// SSTRE (M0.1 LIGHT4, EXP-020d): raster diagnostic only; bit 0 drops the sector ambient,
++// bit 1 the directional-light ambient from newly mixed shadow maps (set before the level loads)
++INDEX shd_iDebugAmbient = 0;
+ 
+ extern const UBYTE *pubClipByte;
+ extern UBYTE aubSqrt[  SQRTTABLESIZE];
+@@ -2430,7 +2433,8 @@ void CLayerMixer::MixOneMipmap(CBrushShadowMap *pbsm, INDEX iMipmap)
+   COLOR colAmbient = 0x80808000UL; // overide ambient light color for dynamic lights only
+   if( !bDynamicOnly) {
+     colAmbient = AdjustColor( lm_pbpoPolygon->bpo_pbscSector->bsc_colAmbient, _slShdHueShift, _slShdSaturation);
+-    if( lm_pbpoPolygon->bpo_ulFlags&BPOF_HASDIRECTIONALAMBIENT) {
++    if( shd_iDebugAmbient&1) colAmbient = 0;
++    if( (lm_pbpoPolygon->bpo_ulFlags&BPOF_HASDIRECTIONALAMBIENT) && !(shd_iDebugAmbient&2)) {
+       {FOREACHINLIST( CBrushShadowLayer, bsl_lnInShadowMap, lm_pbsmShadowMap->bsm_lhLayers, itbsl) {
+         CBrushShadowLayer &bsl = *itbsl;
+         ASSERT( bsl.bsl_plsLightSource!=NULL);

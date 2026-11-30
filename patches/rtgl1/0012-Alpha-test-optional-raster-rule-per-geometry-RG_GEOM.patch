@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Mon, 30 Nov 2026 14:26:04 +0100
+Subject: [PATCH] Alpha test: optional raster rule per geometry
+ (RG_GEOMETRY_UPLOAD_ALPHA_TEST_ALPHA_ONLY_BIT)
+
+RtAlphaTest.rahit keeps a hit of alpha-tested geometry if
+alpha * (1 + avg(rgb)) >= 0.5, so bright texels pass down to alpha 0.25 and
+the cut-out of foliage and grates depends on the colour. A classic
+rasterizer alpha-tests at alpha >= 0.5.
+
+New upload flag RG_GEOMETRY_UPLOAD_ALPHA_TEST_ALPHA_ONLY_BIT: the any-hit
+shader then keeps a hit if the first layer's alpha (texture alpha times the
+layer colour alpha) is >= 0.5. It maps to the former reserved instance flag
+bit 13 (GEOM_INST_FLAG_ALPHA_TEST_ALPHA_ONLY), so the geometry instance
+layout and the global uniform are unchanged. Without the flag the behaviour
+is unchanged; all other shaders compile to identical SPIR-V.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Include/RTGL1/RTGL1.h                    | 6 ++++++
+ Source/Generated/GenerateShaderCommon.py | 2 +-
+ Source/Generated/ShaderCommonC.h         | 2 +-
+ Source/Generated/ShaderCommonGLSL.h      | 2 +-
+ Source/Shaders/RtAlphaTest.rahit         | 7 ++++++-
+ Source/VertexCollector.cpp               | 5 +++++
+ 6 files changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/Include/RTGL1/RTGL1.h b/Include/RTGL1/RTGL1.h
+index 420183b3421c556f325a60e407d18a90318fa72b..caf62b4c41a4d8cebfe4dd953f3ec6326ab2cdbd 100644
+--- a/Include/RTGL1/RTGL1.h
++++ b/Include/RTGL1/RTGL1.h
+@@ -347,6 +347,12 @@ typedef enum RgGeometryUploadFlagBits
+     RG_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_ADD_BIT = 8,
+     // Ignore refl/refr geometry after one refl/refr hit.
+     RG_GEOMETRY_UPLOAD_IGNORE_REFL_REFR_AFTER_ONE_REFL_REFR_BIT = 16,
++    // Only for RG_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED: a ray hit is kept if the alpha
++    // of the first layer (texture alpha times the layer colour alpha) is >= 0.5,
++    // which is the alpha test of a classic rasterizer. Without this flag, a hit is kept
++    // if alpha * (1 + average(rgb)) >= 0.5, so bright texels pass down to alpha 0.25
++    // and the cut-out depends on the colour.
++    RG_GEOMETRY_UPLOAD_ALPHA_TEST_ALPHA_ONLY_BIT = 32,
+ } RgGeometryUploadFlagBits;
+ typedef RgFlags RgGeometryUploadFlags;
+ 
+diff --git a/Source/Generated/GenerateShaderCommon.py b/Source/Generated/GenerateShaderCommon.py
+index 678b520b8c0ff122e22284ee082a1505a342dcdf..99940956e8fab9b355ee17dc95b1acc656444a10 100644
+--- a/Source/Generated/GenerateShaderCommon.py
++++ b/Source/Generated/GenerateShaderCommon.py
+@@ -298,7 +298,7 @@ CONST = {
+     "MATERIAL_BLENDING_MASK_SECOND_LAYER"   : CONST_TO_EVALUATE,
+     "MATERIAL_BLENDING_MASK_THIRD_LAYER"    : CONST_TO_EVALUATE,
+     # 12 first bits are for the blending flags per each layer, others can be used
+-    "GEOM_INST_FLAG_RESERVED_0"             : "1 << 13",
++    "GEOM_INST_FLAG_ALPHA_TEST_ALPHA_ONLY"  : "1 << 13",
+     "GEOM_INST_FLAG_RESERVED_1"             : "1 << 14",
+     "GEOM_INST_FLAG_RESERVED_2"             : "1 << 15",
+     "GEOM_INST_FLAG_RESERVED_3"             : "1 << 16",
+diff --git a/Source/Generated/ShaderCommonC.h b/Source/Generated/ShaderCommonC.h
+index 6958455da0ef2610576582f1e3d202d7f5167e68..527e958957d657b2197ad18acb085825b712cc51 100644
+--- a/Source/Generated/ShaderCommonC.h
++++ b/Source/Generated/ShaderCommonC.h
+@@ -81,7 +81,7 @@ namespace RTGL1
+ #define MATERIAL_BLENDING_MASK_FIRST_LAYER (15)
+ #define MATERIAL_BLENDING_MASK_SECOND_LAYER (240)
+ #define MATERIAL_BLENDING_MASK_THIRD_LAYER (3840)
+-#define GEOM_INST_FLAG_RESERVED_0 (1 << 13)
++#define GEOM_INST_FLAG_ALPHA_TEST_ALPHA_ONLY (1 << 13)
+ #define GEOM_INST_FLAG_RESERVED_1 (1 << 14)
+ #define GEOM_INST_FLAG_RESERVED_2 (1 << 15)
+ #define GEOM_INST_FLAG_RESERVED_3 (1 << 16)
+diff --git a/Source/Generated/ShaderCommonGLSL.h b/Source/Generated/ShaderCommonGLSL.h
+index 01c53ddef53f13987da2222fab79e3211d9dcfaa..5080241469f2f8ac9a65442bc97411031ab4b882 100644
+--- a/Source/Generated/ShaderCommonGLSL.h
++++ b/Source/Generated/ShaderCommonGLSL.h
+@@ -74,7 +74,7 @@
+ #define MATERIAL_BLENDING_MASK_FIRST_LAYER (15)
+ #define MATERIAL_BLENDING_MASK_SECOND_LAYER (240)
+ #define MATERIAL_BLENDING_MASK_THIRD_LAYER (3840)
+-#define GEOM_INST_FLAG_RESERVED_0 (1 << 13)
++#define GEOM_INST_FLAG_ALPHA_TEST_ALPHA_ONLY (1 << 13)
+ #define GEOM_INST_FLAG_RESERVED_1 (1 << 14)
+ #define GEOM_INST_FLAG_RESERVED_2 (1 << 15)
+ #define GEOM_INST_FLAG_RESERVED_3 (1 << 16)
+diff --git a/Source/Shaders/RtAlphaTest.rahit b/Source/Shaders/RtAlphaTest.rahit
+index a2cd9b067c3c4d243241fad2c9e1b7203502cc95..ca8135d9c2dd77cd624d0f280b28b7217e942546 100644
+--- a/Source/Shaders/RtAlphaTest.rahit
++++ b/Source/Shaders/RtAlphaTest.rahit
+@@ -45,8 +45,13 @@ void main()
+ 	// check only first material's albedo
+  	const vec4 color = getTextureSample(tr.materials[0][MATERIAL_ALBEDO_ALPHA_INDEX], texCoord) * tr.materialColors[0];
+ 
++	// GEOM_INST_FLAG_ALPHA_TEST_ALPHA_ONLY: alpha test of a classic rasterizer (alpha >= 0.5);
++	// otherwise the colour-weighted rule, where bright texels pass down to alpha 0.25
++	const bool alphaOnly = (tr.geometryInstanceFlags & GEOM_INST_FLAG_ALPHA_TEST_ALPHA_ONLY) != 0;
++	const float keep = alphaOnly ? color.a : (color.r + color.g + color.b) / 3 * color.a + color.a;
++
+ 	// if must be discarded
+-	if ((color.r + color.g + color.b) / 3 * color.a + color.a < ALPHA_THRESHOLD)
++	if (keep < ALPHA_THRESHOLD)
+ 	{
+ 		// then ignore this intersection, so it won't be the closest hit
+ 		ignoreIntersectionEXT;
+diff --git a/Source/VertexCollector.cpp b/Source/VertexCollector.cpp
+index 5a6057ade3c76a5e230a90e1493ee34f31f88363..2431beadff451bc37bd74d8d4b9f891645e71ae2 100644
+--- a/Source/VertexCollector.cpp
++++ b/Source/VertexCollector.cpp
+@@ -347,6 +347,11 @@ uint32_t VertexCollector::AddGeometry(uint32_t frameIndex, const RgGeometryUploa
+         geomInfo.flags |= GEOM_INST_FLAG_NO_MEDIA_CHANGE;
+     }
+ 
++    if (info.flags & RG_GEOMETRY_UPLOAD_ALPHA_TEST_ALPHA_ONLY_BIT)
++    {
++        geomInfo.flags |= GEOM_INST_FLAG_ALPHA_TEST_ALPHA_ONLY;
++    }
++
+     if (info.flags & RG_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT)
+     {
+         geomInfo.flags |= GEOM_INST_FLAG_REFL_REFR_ALBEDO_MULT;

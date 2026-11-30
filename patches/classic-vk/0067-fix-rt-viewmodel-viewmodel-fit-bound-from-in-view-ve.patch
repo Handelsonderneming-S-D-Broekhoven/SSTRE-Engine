@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lethalbas <lethalbas@gmail.com>
+Date: Sun, 29 Nov 2026 19:04:16 +0100
+Subject: [PATCH] fix(rt,viewmodel): viewmodel fit bound from in-view vertices
+ only (tfe,tse)
+
+Measured with srt_bViewmodelStats: several weapon models upload parts far
+outside the view (up to ~10 m at scale 1, hundreds of vertices; not visible
+in any capture). With them in the bound the fit pulled those weapons to a
+scale of 0.03-0.07, which would bring rasterized first-person parts inside
+the world near plane. Such parts can neither be seen nor clip visibly.
+
+- The max-hold bound counts only vertices inside the view (horizontal
+  half-angle with a 10 % margin on both axes; aspect >= 1).
+- The all-frames bounding-box seed is dropped (same outliers); the first
+  frame of a weapon uses 1.0 m.
+- srt_bViewmodelStats also prints the last traced / rasterized maxima and
+  the number and part of vertices beyond 1 m.
+
+(from m01/wpn2 54c024a4)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SamTFE/Sources/Engine/Raytracing/RTModels.cpp | 58 ++++++++++---------
+ SamTSE/Sources/Engine/Raytracing/RTModels.cpp | 58 ++++++++++---------
+ 2 files changed, 62 insertions(+), 54 deletions(-)
+
+diff --git a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+index b7a9df5acf775b7f4d31e65cbe741eac678886f0..078e5b6ddbbd80f0abac110a11d4cb2eed689e0c 100644
+--- a/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTFE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -277,12 +277,15 @@ struct RT_ViewmodelState
+   FLOAT         invK;       // 1/k of the projection mapping (1 if the projection is off)
+   FLOAT         measuredR;  // largest eye distance of the uploaded parts at scale 1 (this model)
+   bool          measure;    // the projection mapping is active, so measuredR is valid
++  FLOAT         tanHalfFOV; // tan(worldFOV/2): view test for measuredR
+ };
+ static RT_ViewmodelState RT_Viewmodel = {};
+ 
+ // largest eye distance at scale 1 seen so far per weapon model (max-hold, so the scale
+-// does not pulse with the animation); seeded from the all-frames bounding box
++// does not pulse with the animation); in-view vertices only
+ static std::map<const void *, FLOAT> RT_mapViewmodelBound;
++static FLOAT RT_fViewmodelTracedR = 0.0f, RT_fViewmodelRasterR = 0.0f;  // stats only
++static INDEX RT_ctViewmodelFar = 0, RT_iViewmodelFarPart = -1;
+ 
+ static std::vector<FLOAT3D>     RT_avViewmodelPos;
+ static std::vector<FLOAT3D>     RT_avViewmodelNor;
+@@ -446,9 +449,19 @@ static bool RT_ApplyViewmodelProjection(SSRT::CModelGeometry &g, const GFXNormal
+   for (INDEX i = 0; i < ctOut; i++)
+   {
+     const FLOAT3D &pc = RT_avViewmodelPos[i];
+-    // viewmodel fit: eye distance of this vertex at scale 1
++    // viewmodel fit: eye distance of this vertex at scale 1, only for vertices inside the view
++    // (10 % margin; the horizontal half-angle bounds both axes, aspect >= 1). Some weapon models
++    // keep parts far outside the view (up to ~10 m), which can neither be seen nor clip visibly.
+     const FLOAT3D m1(pc(1), pc(2), pc(3) * s.invK);
+-    RT_Viewmodel.measuredR = Max(RT_Viewmodel.measuredR, (FLOAT)m1.Length());
++    const FLOAT fViewDepth = -m1(3) * s.tanHalfFOV * 1.1f;
++    if (fViewDepth > 0.0f && Abs(m1(1)) <= fViewDepth && Abs(m1(2)) <= fViewDepth)
++    {
++      RT_Viewmodel.measuredR = Max(RT_Viewmodel.measuredR, (FLOAT)m1.Length());
++    }
++    // diagnostics (srt_bViewmodelStats): split by traced / rasterized parts, count far vertices
++    if (needNormals) { RT_fViewmodelTracedR = Max(RT_fViewmodelTracedR, (FLOAT)m1.Length()); }
++    else             { RT_fViewmodelRasterR = Max(RT_fViewmodelRasterR, (FLOAT)m1.Length()); }
++    if (m1.Length() > 1.0f) { RT_ctViewmodelFar++; RT_iViewmodelFarPart = RT_ModelPartIndex; }
+     const FLOAT3D q(pc(1) * s.lateralScale, pc(2) * s.lateralScale, pc(3) * s.depthScale);
+     const FLOAT3D w = RT_MulMV(s.camRot, q);
+     GFXVertex &v = RT_avtxViewmodel[i];
+@@ -1494,33 +1507,20 @@ void RT_AddModelEntity(CEntity *penModel, SSRT::Scene *pScene)
+ }
+ 
+ 
+-// SSTRE: viewmodel fit. Returns the eye distance bound of the weapon at scale 1:
+-// the max-hold of the measured parts if this model was drawn before, otherwise the
+-// all-frames bounding box of the main model (attachments are added once measured).
+-// rm holds the model placement relative to the camera at this point.
+-static FLOAT RT_ViewmodelFitBound(CModelObject &mo, const CRenderModel &rm, FLOAT invK)
++// SSTRE: viewmodel fit. Returns the eye distance bound of the weapon at scale 1: the
++// max-hold of the measured in-view vertices if this model was drawn before, otherwise
++// RT_VIEWMODEL_FIRST_BOUND for its first frame. (The all-frames bounding box is not
++// usable: some weapon models keep parts up to ~10 m outside the view, see EXP-026b.)
++#define RT_VIEWMODEL_FIRST_BOUND 1.0f
++static FLOAT RT_ViewmodelFitBound(CModelObject &mo)
+ {
+   const void *key = mo.GetData();
+   auto it = RT_mapViewmodelBound.find(key);
+-  if (it != RT_mapViewmodelBound.end())
++  if (it != RT_mapViewmodelBound.end() && it->second > 0.0f)
+   {
+     return it->second;
+   }
+-
+-  FLOATaabbox3D bb;
+-  mo.GetAllFramesBBox(bb);
+-  const FLOAT3D vMin = bb.Min(), vMax = bb.Max();
+-  FLOAT fBound = 0.0f;
+-  for (INDEX c = 0; c < 8; c++)
+-  {
+-    FLOAT3D p((c & 1) ? vMax(1) : vMin(1), (c & 2) ? vMax(2) : vMin(2), (c & 4) ? vMax(3) : vMin(3));
+-    p(1) *= mo.mo_Stretch(1); p(2) *= mo.mo_Stretch(2); p(3) *= mo.mo_Stretch(3);
+-    const FLOAT3D pc = RT_MulMV(rm.rm_mObjectRotation, p) + rm.rm_vObjectPosition;
+-    const FLOAT3D m1(pc(1), pc(2), pc(3) * invK);
+-    fBound = Max(fBound, (FLOAT)m1.Length());
+-  }
+-  RT_mapViewmodelBound[key] = fBound;
+-  return fBound;
++  return RT_VIEWMODEL_FIRST_BOUND;
+ }
+ 
+ static void RT_ViewmodelFitUpdate(CModelObject &mo)
+@@ -1555,7 +1555,7 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+     FLOAT fBound = 0.0f;
+     if (_srtGlobals.srt_iViewmodelFit > 0 || _srtGlobals.srt_bViewmodelStats)
+     {
+-      fBound = RT_ViewmodelFitBound(*mo, *rm, 1.0f / k);
++      fBound = RT_ViewmodelFitBound(*mo);
+     }
+     if (_srtGlobals.srt_iViewmodelFit > 0)
+     {
+@@ -1567,6 +1567,7 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+       }
+     }
+     RT_Viewmodel.invK = 1.0f / k;
++    RT_Viewmodel.tanHalfFOV = tanf(RadAngle(fWorldFOV * 0.5f));
+     RT_Viewmodel.measure = true;
+     RT_Viewmodel.lateralScale = uEff;
+     RT_Viewmodel.depthScale = uEff / k;
+@@ -1580,11 +1581,14 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+       if (tmNow - tmLastStats >= 1.0f || tmNow < tmLastStats)
+       {
+         tmLastStats = tmNow;
+-        CPrintF("SSTRE viewmodel: fovH %.1f world %.1f k %.3f bound %.3f u %.3f -> %.3f (max dist %.3f m, safe %.3f m, fit %d)\n",
++        CPrintF("SSTRE viewmodel: fovH %.1f world %.1f k %.3f bound %.3f u %.3f -> %.3f (max dist %.3f m, safe %.3f m, fit %d)"
++                " last: traced %.3f raster %.3f far>1m %d (part %d)\n",
+                 fovH, fWorldFOV, k, fBound, u, uEff, fBound * uEff, _srtGlobals.srt_fViewmodelSafeRadius,
+-                (int)_srtGlobals.srt_iViewmodelFit);
++                (int)_srtGlobals.srt_iViewmodelFit, RT_fViewmodelTracedR, RT_fViewmodelRasterR,
++                (int)RT_ctViewmodelFar, (int)RT_iViewmodelFarPart);
+       }
+     }
++    RT_fViewmodelTracedR = 0.0f; RT_fViewmodelRasterR = 0.0f; RT_ctViewmodelFar = 0; RT_iViewmodelFarPart = -1;
+   }
+   // normal orientation alone also runs the CPU path (identity mapping, no clip)
+   if (RT_Viewmodel.orientNormals)
+diff --git a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+index b7a9df5acf775b7f4d31e65cbe741eac678886f0..078e5b6ddbbd80f0abac110a11d4cb2eed689e0c 100644
+--- a/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
++++ b/SamTSE/Sources/Engine/Raytracing/RTModels.cpp
+@@ -277,12 +277,15 @@ struct RT_ViewmodelState
+   FLOAT         invK;       // 1/k of the projection mapping (1 if the projection is off)
+   FLOAT         measuredR;  // largest eye distance of the uploaded parts at scale 1 (this model)
+   bool          measure;    // the projection mapping is active, so measuredR is valid
++  FLOAT         tanHalfFOV; // tan(worldFOV/2): view test for measuredR
+ };
+ static RT_ViewmodelState RT_Viewmodel = {};
+ 
+ // largest eye distance at scale 1 seen so far per weapon model (max-hold, so the scale
+-// does not pulse with the animation); seeded from the all-frames bounding box
++// does not pulse with the animation); in-view vertices only
+ static std::map<const void *, FLOAT> RT_mapViewmodelBound;
++static FLOAT RT_fViewmodelTracedR = 0.0f, RT_fViewmodelRasterR = 0.0f;  // stats only
++static INDEX RT_ctViewmodelFar = 0, RT_iViewmodelFarPart = -1;
+ 
+ static std::vector<FLOAT3D>     RT_avViewmodelPos;
+ static std::vector<FLOAT3D>     RT_avViewmodelNor;
+@@ -446,9 +449,19 @@ static bool RT_ApplyViewmodelProjection(SSRT::CModelGeometry &g, const GFXNormal
+   for (INDEX i = 0; i < ctOut; i++)
+   {
+     const FLOAT3D &pc = RT_avViewmodelPos[i];
+-    // viewmodel fit: eye distance of this vertex at scale 1
++    // viewmodel fit: eye distance of this vertex at scale 1, only for vertices inside the view
++    // (10 % margin; the horizontal half-angle bounds both axes, aspect >= 1). Some weapon models
++    // keep parts far outside the view (up to ~10 m), which can neither be seen nor clip visibly.
+     const FLOAT3D m1(pc(1), pc(2), pc(3) * s.invK);
+-    RT_Viewmodel.measuredR = Max(RT_Viewmodel.measuredR, (FLOAT)m1.Length());
++    const FLOAT fViewDepth = -m1(3) * s.tanHalfFOV * 1.1f;
++    if (fViewDepth > 0.0f && Abs(m1(1)) <= fViewDepth && Abs(m1(2)) <= fViewDepth)
++    {
++      RT_Viewmodel.measuredR = Max(RT_Viewmodel.measuredR, (FLOAT)m1.Length());
++    }
++    // diagnostics (srt_bViewmodelStats): split by traced / rasterized parts, count far vertices
++    if (needNormals) { RT_fViewmodelTracedR = Max(RT_fViewmodelTracedR, (FLOAT)m1.Length()); }
++    else             { RT_fViewmodelRasterR = Max(RT_fViewmodelRasterR, (FLOAT)m1.Length()); }
++    if (m1.Length() > 1.0f) { RT_ctViewmodelFar++; RT_iViewmodelFarPart = RT_ModelPartIndex; }
+     const FLOAT3D q(pc(1) * s.lateralScale, pc(2) * s.lateralScale, pc(3) * s.depthScale);
+     const FLOAT3D w = RT_MulMV(s.camRot, q);
+     GFXVertex &v = RT_avtxViewmodel[i];
+@@ -1494,33 +1507,20 @@ void RT_AddModelEntity(CEntity *penModel, SSRT::Scene *pScene)
+ }
+ 
+ 
+-// SSTRE: viewmodel fit. Returns the eye distance bound of the weapon at scale 1:
+-// the max-hold of the measured parts if this model was drawn before, otherwise the
+-// all-frames bounding box of the main model (attachments are added once measured).
+-// rm holds the model placement relative to the camera at this point.
+-static FLOAT RT_ViewmodelFitBound(CModelObject &mo, const CRenderModel &rm, FLOAT invK)
++// SSTRE: viewmodel fit. Returns the eye distance bound of the weapon at scale 1: the
++// max-hold of the measured in-view vertices if this model was drawn before, otherwise
++// RT_VIEWMODEL_FIRST_BOUND for its first frame. (The all-frames bounding box is not
++// usable: some weapon models keep parts up to ~10 m outside the view, see EXP-026b.)
++#define RT_VIEWMODEL_FIRST_BOUND 1.0f
++static FLOAT RT_ViewmodelFitBound(CModelObject &mo)
+ {
+   const void *key = mo.GetData();
+   auto it = RT_mapViewmodelBound.find(key);
+-  if (it != RT_mapViewmodelBound.end())
++  if (it != RT_mapViewmodelBound.end() && it->second > 0.0f)
+   {
+     return it->second;
+   }
+-
+-  FLOATaabbox3D bb;
+-  mo.GetAllFramesBBox(bb);
+-  const FLOAT3D vMin = bb.Min(), vMax = bb.Max();
+-  FLOAT fBound = 0.0f;
+-  for (INDEX c = 0; c < 8; c++)
+-  {
+-    FLOAT3D p((c & 1) ? vMax(1) : vMin(1), (c & 2) ? vMax(2) : vMin(2), (c & 4) ? vMax(3) : vMin(3));
+-    p(1) *= mo.mo_Stretch(1); p(2) *= mo.mo_Stretch(2); p(3) *= mo.mo_Stretch(3);
+-    const FLOAT3D pc = RT_MulMV(rm.rm_mObjectRotation, p) + rm.rm_vObjectPosition;
+-    const FLOAT3D m1(pc(1), pc(2), pc(3) * invK);
+-    fBound = Max(fBound, (FLOAT)m1.Length());
+-  }
+-  RT_mapViewmodelBound[key] = fBound;
+-  return fBound;
++  return RT_VIEWMODEL_FIRST_BOUND;
+ }
+ 
+ static void RT_ViewmodelFitUpdate(CModelObject &mo)
+@@ -1555,7 +1555,7 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+     FLOAT fBound = 0.0f;
+     if (_srtGlobals.srt_iViewmodelFit > 0 || _srtGlobals.srt_bViewmodelStats)
+     {
+-      fBound = RT_ViewmodelFitBound(*mo, *rm, 1.0f / k);
++      fBound = RT_ViewmodelFitBound(*mo);
+     }
+     if (_srtGlobals.srt_iViewmodelFit > 0)
+     {
+@@ -1567,6 +1567,7 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+       }
+     }
+     RT_Viewmodel.invK = 1.0f / k;
++    RT_Viewmodel.tanHalfFOV = tanf(RadAngle(fWorldFOV * 0.5f));
+     RT_Viewmodel.measure = true;
+     RT_Viewmodel.lateralScale = uEff;
+     RT_Viewmodel.depthScale = uEff / k;
+@@ -1580,11 +1581,14 @@ void RT_AddFirstPersonModel(CModelObject *mo, CRenderModel *rm, ULONG entityId,
+       if (tmNow - tmLastStats >= 1.0f || tmNow < tmLastStats)
+       {
+         tmLastStats = tmNow;
+-        CPrintF("SSTRE viewmodel: fovH %.1f world %.1f k %.3f bound %.3f u %.3f -> %.3f (max dist %.3f m, safe %.3f m, fit %d)\n",
++        CPrintF("SSTRE viewmodel: fovH %.1f world %.1f k %.3f bound %.3f u %.3f -> %.3f (max dist %.3f m, safe %.3f m, fit %d)"
++                " last: traced %.3f raster %.3f far>1m %d (part %d)\n",
+                 fovH, fWorldFOV, k, fBound, u, uEff, fBound * uEff, _srtGlobals.srt_fViewmodelSafeRadius,
+-                (int)_srtGlobals.srt_iViewmodelFit);
++                (int)_srtGlobals.srt_iViewmodelFit, RT_fViewmodelTracedR, RT_fViewmodelRasterR,
++                (int)RT_ctViewmodelFar, (int)RT_iViewmodelFarPart);
+       }
+     }
++    RT_fViewmodelTracedR = 0.0f; RT_fViewmodelRasterR = 0.0f; RT_ctViewmodelFar = 0; RT_iViewmodelFarPart = -1;
+   }
+   // normal orientation alone also runs the CPU path (identity mapping, no clip)
+   if (RT_Viewmodel.orientNormals)
